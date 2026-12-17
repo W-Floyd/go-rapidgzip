@@ -943,10 +943,21 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			}
 			continue
 		}
+		// The loop top leaves 2*258 bytes of capacity, so word copies may
+		// spill up to 7 bytes past the match into unused capacity.
+		o := out[:pos+length+8]
 		out = out[:pos+length]
-		if dist >= length {
-			copy(out[pos:], out[src:src+length])
-		} else {
+		switch {
+		case dist >= 8:
+			for i := 0; i < length; i += 8 {
+				binary.LittleEndian.PutUint64(o[pos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+			}
+		case dist == 1:
+			w := uint64(o[src]) * 0x0101010101010101
+			for i := 0; i < length; i += 8 {
+				binary.LittleEndian.PutUint64(o[pos+i:], w)
+			}
+		default:
 			for filled := copy(out[pos:], out[src:pos]); filled < length; {
 				filled += copy(out[pos+filled:], out[pos:pos+filled])
 			}
@@ -981,6 +992,9 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	b, nb := br.b, br.nb
 	hist := dd.hist
 	wrPos := dd.wrPos
+	if wrPos >= len(hist) {
+		return false, nil
+	}
 	for off+8 <= len(buf) {
 		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
 		take := (63 - nb) >> 3
@@ -1001,9 +1015,6 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		nb -= n
 		v := e >> huffmanValueShift
 		if v < 256 {
-			if wrPos >= len(hist) {
-				break // flushed by the checked loop
-			}
 			hist[wrPos] = byte(v)
 			wrPos++
 			e = hl.chunks[b&(huffmanNumChunks-1)]
