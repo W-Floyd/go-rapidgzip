@@ -740,19 +740,20 @@ func (d *parDecoder) finishBGZFBlock() error {
 		}
 	}
 	d.curGrid++
-	for _, t := range d.pendingTasks {
-		dropTask(t)
-	}
-	d.pendingTasks = make(map[int]*parTask)
 	if !d.ms || d.curGrid >= len(d.blocks) {
+		for _, t := range d.pendingTasks {
+			dropTask(t)
+		}
+		d.pendingTasks = make(map[int]*parTask)
 		return d.finish(d.blocks[d.curGrid-1].blockEnd * 8)
 	}
+	// Tasks for later blocks stay queued: each is exact and standalone, so
+	// it does not depend on this block's history or checksum state.
 	b := d.blocks[d.curGrid]
 	d.curUnc = b.uncmp
-	d.hist = nil
+	d.hist = d.hist[:0]
 	d.curBit = b.deflateOff * 8
 	d.memberCrc, d.memberSize = 0, 0
-	d.nextSched = d.curGrid
 	return nil
 }
 

@@ -162,14 +162,20 @@ func TestDifferentialMatrix(t *testing.T) {
 func TestDifferentialCorruptChecksum(t *testing.T) {
 	payload := makePayload(400, 500_000)
 	comp := gz(t, payload, stdgzip.DefaultCompression)
+	// A BGZF trailer mid-file, after which later blocks are already decoding.
+	bgzfHead := buildBGZF(t, payload[:200_000], 32<<10)
+	bgzf := append(append([]byte(nil), bgzfHead...), buildBGZF(t, payload[200_000:], 32<<10)...)
 	for _, mutate := range []struct {
 		name string
+		comp []byte
 		at   int
 	}{
-		{"crc", len(comp) - 8},
-		{"isize", len(comp) - 4},
+		{"crc", comp, len(comp) - 8},
+		{"isize", comp, len(comp) - 4},
+		{"bgzf-crc", bgzf, len(bgzfHead) - 8},
+		{"bgzf-isize", bgzf, len(bgzfHead) - 4},
 	} {
-		bad := append([]byte(nil), comp...)
+		bad := append([]byte(nil), mutate.comp...)
 		bad[mutate.at] ^= 0xff
 		zr, err := stdgzip.NewReader(bytes.NewReader(bad))
 		if err != nil {
@@ -192,31 +198,42 @@ func TestDifferentialCorruptChecksum(t *testing.T) {
 }
 
 // TestDifferentialMemberBoundaries checks per-member CRC/size accounting and
-// the Multistream=false stop point against compress/gzip.
+// the Multistream=false stop point against compress/gzip. Each BGZF block is
+// a member.
 func TestDifferentialMemberBoundaries(t *testing.T) {
-	var comp, wantAll []byte
+	var concat, wantAll []byte
 	var members [][]byte
 	for i := 0; i < 3; i++ {
 		p := makePayload(int64(500+i), 180_000+i*7_000)
 		members = append(members, p)
 		wantAll = append(wantAll, p...)
-		comp = append(comp, gz(t, p, stdgzip.DefaultCompression)...)
+		concat = append(concat, gz(t, p, stdgzip.DefaultCompression)...)
 	}
+	const bgzfBlock = 32 << 10
 
-	for _, ws := range []int{1, 2, 4, 8} {
-		got, err := readWithWorkers(t, comp, ws, WithChunkSize(64<<10))
-		if err != nil {
-			t.Fatalf("w%d: %v", ws, err)
-		}
-		if !bytes.Equal(got, wantAll) {
-			t.Fatalf("w%d: all members mismatch got %d want %d", ws, len(got), len(wantAll))
-		}
-		only, err := readWithWorkers(t, comp, ws, WithMultistream(false), WithChunkSize(64<<10))
-		if err != nil {
-			t.Fatalf("w%d ms=false: %v", ws, err)
-		}
-		if !bytes.Equal(only, members[0]) {
-			t.Fatalf("w%d ms=false: first member mismatch got %d want %d", ws, len(only), len(members[0]))
+	for _, tc := range []struct {
+		name  string
+		comp  []byte
+		first []byte
+	}{
+		{"members", concat, members[0]},
+		{"bgzf", buildBGZF(t, wantAll, bgzfBlock), wantAll[:bgzfBlock]},
+	} {
+		for _, ws := range []int{1, 2, 4, 8} {
+			got, err := readWithWorkers(t, tc.comp, ws, WithChunkSize(64<<10))
+			if err != nil {
+				t.Fatalf("%s w%d: %v", tc.name, ws, err)
+			}
+			if !bytes.Equal(got, wantAll) {
+				t.Fatalf("%s w%d: all members mismatch got %d want %d", tc.name, ws, len(got), len(wantAll))
+			}
+			only, err := readWithWorkers(t, tc.comp, ws, WithMultistream(false), WithChunkSize(64<<10))
+			if err != nil {
+				t.Fatalf("%s w%d ms=false: %v", tc.name, ws, err)
+			}
+			if !bytes.Equal(only, tc.first) {
+				t.Fatalf("%s w%d ms=false: first member mismatch got %d want %d", tc.name, ws, len(only), len(tc.first))
+			}
 		}
 	}
 }
