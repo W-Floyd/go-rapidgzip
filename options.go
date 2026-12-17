@@ -15,6 +15,21 @@ const (
 	HuffmanOnly        = flate.HuffmanOnly
 )
 
+// Checkpoint is a confirmed DEFLATE block boundary emitted while decoding.
+// Window holds up to WindowSize uncompressed bytes immediately preceding
+// Uncompressed (nil for the first block of a stream/member); the slice is
+// owned by the receiver.
+type Checkpoint struct {
+	CompressedBit int64
+	Uncompressed  int64
+	Window        []byte
+}
+
+// LiveCheckpoint is called synchronously as each decoded block boundary is
+// confirmed. It runs on the consumer goroutine and must not call Read on the
+// same Reader.
+type LiveCheckpoint func(Checkpoint)
+
 // Options configures a Reader, index build, or random-access decode.
 type Options struct {
 	// Workers is the number of parallel decompression goroutines. 0 selects
@@ -52,6 +67,9 @@ type Options struct {
 	// is known, sparsely) instead of dense 32 KiB arrays. Default false for
 	// byte-compatibility with indexed_gzip.
 	SparseWindows bool
+	// LiveCheckpoints, when non-nil, is called for every confirmed deflate
+	// block boundary as decoding progresses.
+	LiveCheckpoints LiveCheckpoint
 
 	// raw marks a reader over a bare DEFLATE stream (no gzip framing).
 	raw bool
@@ -88,4 +106,7 @@ func WithIndex(ix *Index) Option     { return func(o *Options) { o.Index = ix } 
 func WithKeepIndex(v bool) Option    { return func(o *Options) { o.KeepIndex = v } }
 func WithSparseWindows(v bool) Option {
 	return func(o *Options) { o.SparseWindows = v }
+}
+func WithLiveCheckpoints(fn LiveCheckpoint) Option {
+	return func(o *Options) { o.LiveCheckpoints = fn }
 }
