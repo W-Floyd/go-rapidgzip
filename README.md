@@ -26,7 +26,7 @@ _, err = io.Copy(os.Stdout, r)
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `WithWorkers(n)` | `GOMAXPROCS` | `1` forces sequential decoding; `0` means `GOMAXPROCS`. |
-| `WithChunkSize(n)` | `1 MiB` | Target decompressed size of each speculative chunk. |
+| `WithChunkSize(n)` | `auto (256 KiB-4 MiB)` | Target decompressed size of each speculative chunk. `0` selects an automatic target from workers, stream size, and compressibility; a positive value overrides it. |
 | `WithMaxChunkRatio(n)` | `20` | Decompression-bomb guard (with a 64 MiB safety floor). |
 | `WithReadAhead(n)` | `2*Workers` | Chunks prefetched ahead of the consumer. |
 | `WithWindowSize(n)` | `32768` | LZ77 window recorded in index checkpoints. |
@@ -98,8 +98,9 @@ _ = ix.Validate(compSize, uncSize)
   `ErrIndexMismatch`, `ErrNoIndex`, `ErrNotSeekable`, `ErrTooLarge`,
   `ErrInvalidOptions`. Use `errors.Is`.
 - **Decompression bombs:** parallel chunk decoding is bounded by
-  `MaxChunkRatio*ChunkSize` with a 64 MiB floor per chunk; `Read` streams
-  output so sequential decoding is not pre-limited.
+  `MaxChunkRatio*ChunkSize` using the resolved target (a 4 MiB cap when auto)
+  with a 64 MiB floor per chunk; `Read` streams output so sequential decoding
+  is not pre-limited.
 
 ## CLI
 

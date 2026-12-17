@@ -109,7 +109,7 @@ func buildBGZF(t *testing.T, payload []byte, block int) []byte {
 func TestDifferentialMatrix(t *testing.T) {
 	cases := buildDifferentialCases(t)
 	workers := []int{1, 2, 4, 8}
-	chunkSizes := []int{256 << 10, 1 << 20, 4 << 20}
+	chunkSizes := []int{0, 256 << 10, 1 << 20, 4 << 20}
 
 	for _, tc := range cases {
 		// Reference: stdlib decode.
@@ -130,7 +130,13 @@ func TestDifferentialMatrix(t *testing.T) {
 
 		for _, ws := range workers {
 			for _, cs := range chunkSizes {
-				got, err := readWithWorkers(t, tc.comp, ws, WithChunkSize(cs))
+				var opts []Option
+				if cs == 0 {
+					opts = nil // auto default
+				} else {
+					opts = []Option{WithChunkSize(cs)}
+				}
+				got, err := readWithWorkers(t, tc.comp, ws, opts...)
 				if err != nil {
 					t.Fatalf("%s w%d cs%d: %v", tc.name, ws, cs, err)
 				}
@@ -254,7 +260,11 @@ func TestDifferentialIndexDeterminism(t *testing.T) {
 	comp := gzFlushed(t, payload, 64<<10)
 
 	build := func(ws, cs int) []byte {
-		r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(ws), WithChunkSize(cs), WithKeepIndex(true), WithIndexSpacing(256<<10))
+		opts := []Option{WithWorkers(ws), WithKeepIndex(true), WithIndexSpacing(256 << 10)}
+		if cs != 0 {
+			opts = append(opts, WithChunkSize(cs))
+		}
+		r, err := NewReaderWithOptions(bytes.NewReader(comp), opts...)
 		if err != nil {
 			t.Fatalf("w%d cs%d: %v", ws, cs, err)
 		}
@@ -274,7 +284,7 @@ func TestDifferentialIndexDeterminism(t *testing.T) {
 	}
 	want := build(1, 1<<20)
 	for _, ws := range []int{2, 4, 8} {
-		for _, cs := range []int{256 << 10, 1 << 20, 4 << 20} {
+		for _, cs := range []int{0, 256 << 10, 1 << 20, 4 << 20} {
 			got := build(ws, cs)
 			if !bytes.Equal(got, want) {
 				t.Errorf("w%d cs%d: index differs (%d vs %d bytes)", ws, cs, len(got), len(want))

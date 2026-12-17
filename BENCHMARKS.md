@@ -99,3 +99,20 @@ Smaller chunks make the compressed grid adapt faster (better parallelism at
 2 workers) but increase per-chunk scheduling and buffer overhead, so larger
 `ChunkSize` values win at 4/8 workers. `Workers: 1` stays on the sequential
 path and is unaffected.
+
+## ChunkSize auto-tune results
+
+Fixture: 1024 MiB `realistic` (`/tmp/real1g.gz`, deflate flush every 64 KiB),
+in-memory reader, 3 warm repeats, best MB/s. `auto` is the new default
+(`ChunkSize == 0`).
+
+| Workers | auto target | auto | 1 MiB | 4 MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 4 MiB | 774 | 598 | 748 |
+| 4 | 4 MiB | 1429 | 1120 | 1448 |
+| 8 | 4 MiB | 2710 | 2088 | 2586 |
+| 16 | 2 MiB | 3777 | 3503 | 3742 |
+
+Auto-tune matches the better fixed size (within run noise) at every worker
+count on the realistic fixture; at 8 workers it is +29.8% over the old 1 MiB
+default.
