@@ -35,7 +35,7 @@ type parTask struct {
 type parDecoder struct {
 	ra   io.ReaderAt
 	size int64 // absolute end offset (exclusive)
-	opts Options
+	opts options
 
 	workers   int
 	initStep  int64   // initial compressed grid spacing in bytes
@@ -133,7 +133,7 @@ func resolveAutoChunk(workers int, estUnc int64, target int, ratio float64, rati
 
 // markModeFor selects what block marks the decoder needs to keep for the
 // given options and attached index.
-func markModeFor(opts Options, ix *Index) markMode {
+func markModeFor(opts options, ix *Index) markMode {
 	if opts.KeepIndex && ix != nil {
 		return marksIndex
 	}
@@ -143,8 +143,8 @@ func markModeFor(opts Options, ix *Index) markMode {
 	return marksNone
 }
 
-func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {
-	defOpts := DefaultOptions()
+func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*parDecoder, Header, error) {
+	defOpts := defaultOptions()
 	if opts.Workers <= 0 {
 		opts.Workers = defOpts.Workers
 	}
@@ -271,7 +271,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 // far more than MaxChunkRatio*ChunkSize at high compression ratios (a
 // 65 KiB BestSpeed block can expand to several MiB), so the cap never drops
 // below a safe floor while still guarding against decompression bombs.
-func parMaxOut(opts Options) int {
+func parMaxOut(opts options) int {
 	capOut := opts.MaxChunkRatio * opts.ChunkSize
 	if capOut < 64<<20 {
 		capOut = 64 << 20
@@ -281,7 +281,7 @@ func parMaxOut(opts Options) int {
 
 // parMaxOutAuto keeps the bomb guard valid while an auto-tuned target can
 // still grow up to autoChunkMax after the first chunk.
-func parMaxOutAuto(opts Options, auto bool) int {
+func parMaxOutAuto(opts options, auto bool) int {
 	if !auto {
 		return parMaxOut(opts)
 	}
@@ -945,7 +945,7 @@ type parallelReader struct {
 	closed  bool
 }
 
-func newParallelReader(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parallelReader, error) {
+func newParallelReader(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*parallelReader, error) {
 	dec, hdr, err := newParDecoder(ra, base, end, opts, ix)
 	if err != nil {
 		return nil, err

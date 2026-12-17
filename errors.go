@@ -22,6 +22,6 @@ var (
 	ErrNotSeekable = errors.New("gzip: source is not seekable")
 	// ErrTooLarge reports a decoded chunk that exceeded its size guard.
 	ErrTooLarge = errors.New("gzip: decompressed chunk exceeds size limit")
-	// ErrInvalidOptions reports invalid Options values.
+	// ErrInvalidOptions reports invalid option values.
 	ErrInvalidOptions = errors.New("gzip: invalid options")
 )

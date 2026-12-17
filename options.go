@@ -2,6 +2,7 @@ package gzip
 
 import (
 	"compress/flate"
+	"fmt"
 	"runtime"
 )
 
@@ -30,59 +31,32 @@ type Checkpoint struct {
 // same Reader.
 type LiveCheckpoint func(Checkpoint)
 
-// Options configures a Reader, index build, or random-access decode.
-type Options struct {
-	// Workers is the number of parallel decompression goroutines. 0 selects
-	// runtime.GOMAXPROCS(0); 1 forces the sequential path.
-	Workers int
-	// ChunkSize is the target number of decompressed bytes decoded per
-	// speculative chunk. 0 selects an automatic target on the parallel
-	// seekable path; a positive value overrides it. Default 0 (auto).
-	ChunkSize int
-	// MaxChunkRatio bounds decompressed chunk size as a multiple of ChunkSize
-	// to guard against decompression bombs. Default 20.
-	MaxChunkRatio int
-	// ReadAhead is the maximum number of chunks prefetched ahead of the
-	// consumer. Default 2*Workers (minimum 2).
-	ReadAhead int
-	// WindowSize is the LZ77 window in bytes. Must be 32768; larger values
-	// are accepted for format compatibility but deflate cannot need more.
-	WindowSize int
-	// IndexSpacing is the uncompressed distance between generated index
-	// checkpoints. Default 1 MiB.
-	IndexSpacing int
-	// CacheSize is the maximum number of bytes kept in the random-access
-	// decoded-chunk cache. Default 64 MiB.
-	CacheSize int
-	// VerifyCRC controls gzip CRC32/ISIZE verification. Default true.
-	VerifyCRC bool
-	// Multistream enables concatenated gzip member support. Default true.
-	Multistream bool
-	// Index is an optional preloaded index attached at open.
-	Index *Index
-	// KeepIndex records confirmed checkpoints while decoding so they can be
-	// exported with Reader.Index.
-	KeepIndex bool
-	// SparseWindows stores index windows compressed (and, when marker usage
-	// is known, sparsely) instead of dense 32 KiB arrays. Default false for
-	// byte-compatibility with indexed_gzip.
-	SparseWindows bool
-	// LiveCheckpoints, when non-nil, is called for every confirmed deflate
-	// block boundary as decoding progresses.
+// options configures a Reader, index build, or random-access decode. Zero
+// values mean "default"; newOptions resolves them.
+type options struct {
+	Workers         int
+	ChunkSize       int // 0 = auto-tuned on the parallel seekable path
+	MaxChunkRatio   int
+	ReadAhead       int // 0 = max(2*Workers, 2)
+	WindowSize      int
+	IndexSpacing    int
+	CacheSize       int
+	VerifyCRC       bool
+	Multistream     bool
+	Index           *Index
+	KeepIndex       bool
+	SparseWindows   bool
 	LiveCheckpoints LiveCheckpoint
 
 	// raw marks a reader over a bare DEFLATE stream (no gzip framing).
 	raw bool
 }
 
-// DefaultOptions returns the options used by NewReader.
-func DefaultOptions() Options {
-	return Options{
+func defaultOptions() options {
+	return options{
 		Workers:       runtime.GOMAXPROCS(0),
-		ChunkSize:     0,
 		MaxChunkRatio: 20,
-		ReadAhead:     0,
-		WindowSize:    1 << 15,
+		WindowSize:    maxMatchOffset,
 		IndexSpacing:  1 << 20,
 		CacheSize:     64 << 20,
 		VerifyCRC:     true,
@@ -90,67 +64,127 @@ func DefaultOptions() Options {
 	}
 }
 
-// newOptions returns DefaultOptions with opts applied in order.
-func newOptions(opts []Option) Options {
-	cfg := DefaultOptions()
+// newOptions applies opts over the defaults, rejects invalid values with
+// ErrInvalidOptions, and resolves zero values to their defaults.
+func newOptions(opts []Option) (options, error) {
+	cfg := defaultOptions()
 	for _, o := range opts {
 		if o != nil {
 			o(&cfg)
 		}
 	}
-	return cfg
-}
-
-func (o Options) windowSize() int {
-	if o.WindowSize <= 0 {
-		return maxMatchOffset
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"Workers", cfg.Workers},
+		{"ChunkSize", cfg.ChunkSize},
+		{"MaxChunkRatio", cfg.MaxChunkRatio},
+		{"ReadAhead", cfg.ReadAhead},
+		{"WindowSize", cfg.WindowSize},
+		{"IndexSpacing", cfg.IndexSpacing},
+		{"CacheSize", cfg.CacheSize},
+	} {
+		if f.v < 0 {
+			return options{}, fmt.Errorf("%w: %s %d < 0", ErrInvalidOptions, f.name, f.v)
+		}
 	}
-	return o.WindowSize
-}
-
-func (o Options) indexSpacing() int {
-	if o.IndexSpacing <= 0 {
-		return 1 << 20
+	if cfg.WindowSize != 0 && cfg.WindowSize < maxMatchOffset {
+		return options{}, fmt.Errorf("%w: WindowSize %d < %d", ErrInvalidOptions, cfg.WindowSize, maxMatchOffset)
 	}
-	return o.IndexSpacing
+	def := defaultOptions()
+	if cfg.Workers == 0 {
+		cfg.Workers = def.Workers
+	}
+	if cfg.MaxChunkRatio == 0 {
+		cfg.MaxChunkRatio = def.MaxChunkRatio
+	}
+	if cfg.WindowSize == 0 {
+		cfg.WindowSize = def.WindowSize
+	}
+	if cfg.IndexSpacing == 0 {
+		cfg.IndexSpacing = def.IndexSpacing
+	}
+	if cfg.CacheSize == 0 {
+		cfg.CacheSize = def.CacheSize
+	}
+	if cfg.ReadAhead == 0 {
+		cfg.ReadAhead = max(2*cfg.Workers, 2)
+	}
+	return cfg, nil
 }
 
 // emptyIndex returns an index with o's geometry, to be filled while decoding.
-func (o Options) emptyIndex(compressedSize int64) *Index {
+func (o options) emptyIndex(compressedSize int64) *Index {
 	return &Index{
 		CompressedSize: max(compressedSize, 0),
-		Spacing:        o.indexSpacing(),
-		WindowSize:     o.windowSize(),
+		Spacing:        o.IndexSpacing,
+		WindowSize:     o.WindowSize,
 		SparseWindows:  o.SparseWindows,
 	}
 }
 
 // captureIndex returns the index to fill while reading when KeepIndex is set,
 // or nil.
-func (o Options) captureIndex(compressedSize int64) *Index {
+func (o options) captureIndex(compressedSize int64) *Index {
 	if !o.KeepIndex {
 		return nil
 	}
 	return o.emptyIndex(compressedSize)
 }
 
-// Option is a functional option for Reader/Index construction.
-type Option func(*Options)
+// Option configures a Reader, index build, or random-access decode.
+type Option func(*options)
 
-func WithWorkers(n int) Option       { return func(o *Options) { o.Workers = n } }
-func WithChunkSize(n int) Option     { return func(o *Options) { o.ChunkSize = n } }
-func WithMaxChunkRatio(n int) Option { return func(o *Options) { o.MaxChunkRatio = n } }
-func WithReadAhead(n int) Option     { return func(o *Options) { o.ReadAhead = n } }
-func WithWindowSize(n int) Option    { return func(o *Options) { o.WindowSize = n } }
-func WithIndexSpacing(n int) Option  { return func(o *Options) { o.IndexSpacing = n } }
-func WithCacheSize(n int) Option     { return func(o *Options) { o.CacheSize = n } }
-func WithVerifyCRC(v bool) Option    { return func(o *Options) { o.VerifyCRC = v } }
-func WithMultistream(v bool) Option  { return func(o *Options) { o.Multistream = v } }
-func WithIndex(ix *Index) Option     { return func(o *Options) { o.Index = ix } }
-func WithKeepIndex(v bool) Option    { return func(o *Options) { o.KeepIndex = v } }
-func WithSparseWindows(v bool) Option {
-	return func(o *Options) { o.SparseWindows = v }
-}
+// WithWorkers sets the number of parallel decompression goroutines. 0
+// selects runtime.GOMAXPROCS(0); 1 forces the sequential path.
+func WithWorkers(n int) Option { return func(o *options) { o.Workers = n } }
+
+// WithChunkSize sets the target number of decompressed bytes per speculative
+// chunk. 0 (the default) auto-tunes it on the parallel seekable path.
+func WithChunkSize(n int) Option { return func(o *options) { o.ChunkSize = n } }
+
+// WithMaxChunkRatio bounds decompressed chunk size as a multiple of the
+// chunk size, guarding against decompression bombs. Default 20.
+func WithMaxChunkRatio(n int) Option { return func(o *options) { o.MaxChunkRatio = n } }
+
+// WithReadAhead sets the maximum number of chunks prefetched ahead of the
+// consumer. Default 2*workers (minimum 2).
+func WithReadAhead(n int) Option { return func(o *options) { o.ReadAhead = n } }
+
+// WithWindowSize sets the LZ77 window in bytes recorded in index
+// checkpoints. Default and minimum 32768; larger values are accepted for
+// GZIDX compatibility but deflate cannot reference more.
+func WithWindowSize(n int) Option { return func(o *options) { o.WindowSize = n } }
+
+// WithIndexSpacing sets the uncompressed distance between generated index
+// checkpoints. Default 1 MiB.
+func WithIndexSpacing(n int) Option { return func(o *options) { o.IndexSpacing = n } }
+
+// WithCacheSize sets the maximum bytes kept in the random-access
+// decoded-chunk cache. Default 64 MiB.
+func WithCacheSize(n int) Option { return func(o *options) { o.CacheSize = n } }
+
+// WithVerifyCRC controls gzip CRC32/ISIZE verification. Default true.
+func WithVerifyCRC(v bool) Option { return func(o *options) { o.VerifyCRC = v } }
+
+// WithMultistream controls concatenated gzip member support. Default true.
+func WithMultistream(v bool) Option { return func(o *options) { o.Multistream = v } }
+
+// WithIndex attaches a preloaded index at open.
+func WithIndex(ix *Index) Option { return func(o *options) { o.Index = ix } }
+
+// WithKeepIndex records checkpoints while decoding so they can be exported
+// with Reader.Index.
+func WithKeepIndex(v bool) Option { return func(o *options) { o.KeepIndex = v } }
+
+// WithSparseWindows stores index windows compressed (and, when marker usage
+// is known, sparsely) instead of dense 32 KiB arrays. Default false, for
+// byte-compatibility with indexed_gzip.
+func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindows = v } }
+
+// WithLiveCheckpoints calls fn for every confirmed deflate block boundary as
+// decoding progresses.
 func WithLiveCheckpoints(fn LiveCheckpoint) Option {
-	return func(o *Options) { o.LiveCheckpoints = fn }
+	return func(o *options) { o.LiveCheckpoints = fn }
 }

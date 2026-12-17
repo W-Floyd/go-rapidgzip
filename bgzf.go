@@ -147,7 +147,7 @@ func verifyBGZFBlock(ra io.ReaderAt, defOff, end int64) (int64, error) {
 
 // buildBGZFIndex returns a windowless index with a point at each selected
 // BGZF block start (spacing permitting). Every block is fully validated.
-func buildBGZFIndex(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
+func buildBGZFIndex(ra io.ReaderAt, size int64, opts options) (*Index, error) {
 	blocks, ok, err := buildBGZFTable(ra, size)
 	if err != nil {
 		return nil, err

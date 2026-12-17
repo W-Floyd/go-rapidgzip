@@ -8,7 +8,10 @@ import "io"
 //
 // It is the caller's responsibility to call Reader.Close when done.
 func NewRawReader(r io.Reader, opts ...Option) (*Reader, error) {
-	cfg := rawOptions(opts)
+	cfg, err := rawOptions(opts)
+	if err != nil {
+		return nil, err
+	}
 	z := &Reader{opts: cfg}
 	if err := z.open(r, nil); err != nil {
 		return nil, err
@@ -20,12 +23,16 @@ func NewRawReader(r io.Reader, opts ...Option) (*Reader, error) {
 // Sequential Reads use the parallel pipeline; Seek and ReadAt require an
 // attached index (WithIndex).
 func NewRawReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
-	return newReaderAt(ra, size, rawOptions(opts))
+	cfg, err := rawOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return newReaderAt(ra, size, cfg)
 }
 
-func rawOptions(opts []Option) Options {
-	cfg := newOptions(opts)
+func rawOptions(opts []Option) (options, error) {
+	cfg, err := newOptions(opts)
 	cfg.raw = true
 	cfg.Multistream = false
-	return cfg
+	return cfg, err
 }

@@ -132,7 +132,7 @@ func pointBitPos(pt *Point) int64 {
 // output. A chunk ending before chunkEnd means the next point does not follow
 // this one in the stream (for example an interior point after EOF); callers
 // use the point list's own bounds, so this only guards against corruption.
-func decodeIndexChunk(ra io.ReaderAt, size int64, opts Options, pts []Point, idx int, chunkEnd int64) ([]byte, error) {
+func decodeIndexChunk(ra io.ReaderAt, size int64, opts options, pts []Point, idx int, chunkEnd int64) ([]byte, error) {
 	pt := &pts[idx]
 	bitPos := pointBitPos(pt)
 	d, err := newIndexedDecoderAt(ra, size, bitPos, pt.Window, opts, nil, false, pt.Window == nil)

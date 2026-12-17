@@ -74,7 +74,7 @@ type decoder interface {
 type Reader struct {
 	Header // valid after NewReader or Reader.Reset
 
-	opts        Options // preserved across Reset
+	opts        options // preserved across Reset
 	multistream bool
 	dec         decoder
 	pos         int64 // uncompressed offset of the next byte returned
@@ -98,7 +98,10 @@ func NewReader(r io.Reader) (*Reader, error) {
 // NewReaderWithOptions creates a Reader with the given options. Parallel
 // decompression is enabled by default when the input allows it.
 func NewReaderWithOptions(r io.Reader, opts ...Option) (*Reader, error) {
-	cfg := newOptions(opts)
+	cfg, err := newOptions(opts)
+	if err != nil {
+		return nil, err
+	}
 	z := &Reader{opts: cfg, multistream: cfg.Multistream}
 	if err := z.open(r, nil); err != nil {
 		return nil, err
@@ -257,7 +260,7 @@ type seqReader struct {
 }
 
 // reset prepares s to decode r and returns the first member's header.
-func (s *seqReader) reset(r io.Reader, opts Options) (Header, error) {
+func (s *seqReader) reset(r io.Reader, opts options) (Header, error) {
 	*s = seqReader{
 		decompressor: s.decompressor,
 		chunk:        s.chunk,

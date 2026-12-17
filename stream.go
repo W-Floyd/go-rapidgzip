@@ -233,8 +233,8 @@ type streamDecoder struct {
 // newStreamDecoder starts parallel speculative decoding over a non-seekable
 // stream. The stream size is unknown (-1); tasks block in ReadAt until the
 // producer has read the needed compressed bytes.
-func newStreamDecoder(r io.Reader, opts Options, ix *Index) (*streamDecoder, Header, error) {
-	defOpts := DefaultOptions()
+func newStreamDecoder(r io.Reader, opts options, ix *Index) (*streamDecoder, Header, error) {
+	defOpts := defaultOptions()
 	if opts.Workers <= 0 {
 		opts.Workers = defOpts.Workers
 	}
@@ -263,7 +263,7 @@ func newStreamDecoder(r io.Reader, opts Options, ix *Index) (*streamDecoder, Hea
 }
 
 // newStreamParallelReader returns a parallelReader over a non-seekable r.
-func newStreamParallelReader(r io.Reader, opts Options, ix *Index) (*parallelReader, error) {
+func newStreamParallelReader(r io.Reader, opts options, ix *Index) (*parallelReader, error) {
 	sd, hdr, err := newStreamDecoder(r, opts, ix)
 	if err != nil {
 		return nil, err

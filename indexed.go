@@ -166,7 +166,7 @@ func addCheckpoint(ix *Index, bitPos, uncmp int64, window []byte) {
 type indexedDecoder struct {
 	ra           io.ReaderAt
 	size         int64
-	opts         Options
+	opts         options
 	inf          *inflater
 	pending      []byte
 	decodedPos   int64 // absolute uncompressed offset after all decoded bytes
@@ -187,13 +187,13 @@ type indexedDecoder struct {
 	bitPos       int64
 }
 
-func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts Options, ix *Index, startEmittingIndex bool) (*indexedDecoder, error) {
+func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts options, ix *Index, startEmittingIndex bool) (*indexedDecoder, error) {
 	return newIndexedDecoderAt(ra, size, bitPos, dict, opts, ix, startEmittingIndex, dict == nil)
 }
 
-func newIndexedDecoderAt(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts Options, ix *Index, startEmittingIndex, fullMember bool) (*indexedDecoder, error) {
-	ws := opts.windowSize()
-	spacing := opts.indexSpacing()
+func newIndexedDecoderAt(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts options, ix *Index, startEmittingIndex, fullMember bool) (*indexedDecoder, error) {
+	ws := opts.WindowSize
+	spacing := opts.IndexSpacing
 	d := &indexedDecoder{
 		ra:          ra,
 		size:        size,
@@ -237,7 +237,7 @@ func (d *indexedDecoder) pump() error {
 		if d.wantIndex && (d.needFirstPnt || uncmp-d.lastPoint >= int64(d.spacing)) {
 			var win []byte
 			if !d.needFirstPnt {
-				win = d.inf.dict.window(d.opts.windowSize())
+				win = d.inf.dict.window(d.opts.WindowSize)
 			}
 			addCheckpoint(d.ix, bitPos, uncmp, win)
 			d.needFirstPnt = false
@@ -317,7 +317,7 @@ func (d *indexedDecoder) finishMember() error {
 		return err
 	}
 	_ = hdr
-	ws := d.opts.windowSize()
+	ws := d.opts.WindowSize
 	d.memberUncmp = d.decodedPos
 	if d.wantIndex && d.memberUncmp-d.lastPoint >= int64(d.spacing) {
 		// Member-boundary checkpoint: windowless, at the first deflate block.
@@ -425,7 +425,7 @@ func (d *indexedDecoder) skip(n int64) error {
 // scanGzip walks all members of a gzip file, optionally recording a complete
 // index and/or validating CRCs. It uses the streaming decoder to visit every
 // block boundary.
-func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
+func scanGzip(ra io.ReaderAt, size int64, opts options) (*Index, error) {
 	if _, _, _, ok := isBGZFHeader(ra, size, 0); ok {
 		return buildBGZFIndex(ra, size, opts)
 	}
@@ -455,7 +455,10 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 // BuildIndex scans a gzip file in memory-backed io.ReaderAt form and returns a
 // complete index. The provided size must be the compressed file size.
 func BuildIndex(r io.ReaderAt, size int64, opts ...Option) (*Index, error) {
-	cfg := newOptions(opts)
+	cfg, err := newOptions(opts)
+	if err != nil {
+		return nil, err
+	}
 	if size < 0 {
 		return nil, fmt.Errorf("%w: negative size", ErrInvalidOptions)
 	}
@@ -465,6 +468,9 @@ func BuildIndex(r io.ReaderAt, size int64, opts ...Option) (*Index, error) {
 // BuildIndexReader builds an index from a non-seekable reader. It buffers the
 // compressed input in memory.
 func BuildIndexReader(r io.Reader, opts ...Option) (*Index, error) {
+	if _, err := newOptions(opts); err != nil {
+		return nil, err
+	}
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
@@ -533,10 +539,14 @@ func readerSize(ra io.ReaderAt, declared int64) int64 {
 // NewReaderAt opens a gzip reader over a random-access source, enabling Seek,
 // ReadAt, and indexed decoding.
 func NewReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
-	return newReaderAt(ra, size, newOptions(opts))
+	cfg, err := newOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return newReaderAt(ra, size, cfg)
 }
 
-func newReaderAt(ra io.ReaderAt, size int64, cfg Options) (*Reader, error) {
+func newReaderAt(ra io.ReaderAt, size int64, cfg options) (*Reader, error) {
 	if size <= 0 {
 		size = readerSize(ra, size)
 	}
