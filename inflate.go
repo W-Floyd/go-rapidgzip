@@ -36,7 +36,7 @@ type huffmanDecoder struct {
 	linkMask uint32
 }
 
-func (h *huffmanDecoder) init(lengths []int) bool {
+func (h *huffmanDecoder) init(lengths []int, kind int) bool {
 	h.min = 0
 	h.linkMask = 0
 	clear(h.chunks[:])
@@ -97,7 +97,7 @@ func (h *huffmanDecoder) init(lengths []int) bool {
 		}
 		code := nextcode[n]
 		nextcode[n]++
-		chunk := uint32(i<<huffmanValueShift | n)
+		chunk := uint32(symValue(kind, i)<<huffmanValueShift | n)
 		reverse := int(bits.Reverse16(uint16(code)))
 		reverse >>= uint(16 - n)
 		if n <= huffmanChunkBits {
@@ -133,35 +133,55 @@ func init() {
 	for i := 280; i < 288; i++ {
 		bits[i] = 8
 	}
-	fixedHuffmanDecoder.init(bits[:])
+	fixedHuffmanDecoder.init(bits[:], symLitLen)
 	// Distance codes 30 and 31 complete the 5-bit code; decoding rejects them.
 	for i := range 32 {
 		bits[i] = 5
 	}
-	fixedDistDecoder.init(bits[:32])
+	fixedDistDecoder.init(bits[:32], symDist)
 }
 
-// lengthTab and distTab hold base<<8 | extra bits for length symbols
-// 257..285 and distance symbols 0..29.
-var lengthTab = [29]uint32{
-	3 << 8, 4 << 8, 5 << 8, 6 << 8, 7 << 8, 8 << 8, 9 << 8, 10 << 8,
-	11<<8 | 1, 13<<8 | 1, 15<<8 | 1, 17<<8 | 1,
-	19<<8 | 2, 23<<8 | 2, 27<<8 | 2, 31<<8 | 2,
-	35<<8 | 3, 43<<8 | 3, 51<<8 | 3, 59<<8 | 3,
-	67<<8 | 4, 83<<8 | 4, 99<<8 | 4, 115<<8 | 4,
-	131<<8 | 5, 163<<8 | 5, 195<<8 | 5, 227<<8 | 5,
-	258 << 8,
-}
+// Table values by symbol kind. symLitLen keeps literals and end-of-block
+// as is and maps length symbols to lenFlag | extra<<9 | base; invalid
+// 286/287 map to 257. symDist maps distance symbols to extra<<15 | base;
+// invalid 30/31 map to 0. Decoders then need no per-symbol base tables.
+const (
+	symRaw = iota
+	symLitLen
+	symDist
 
-var distTab = [32]uint32{
-	1 << 8, 2 << 8, 3 << 8, 4 << 8,
-	5<<8 | 1, 7<<8 | 1, 9<<8 | 2, 13<<8 | 2,
-	17<<8 | 3, 25<<8 | 3, 33<<8 | 4, 49<<8 | 4,
-	65<<8 | 5, 97<<8 | 5, 129<<8 | 6, 193<<8 | 6,
-	257<<8 | 7, 385<<8 | 7, 513<<8 | 8, 769<<8 | 8,
-	1025<<8 | 9, 1537<<8 | 9, 2049<<8 | 10, 3073<<8 | 10,
-	4097<<8 | 11, 6145<<8 | 11, 8193<<8 | 12, 12289<<8 | 12,
-	16385<<8 | 13, 24577<<8 | 13,
+	lenFlag = 1 << 15
+)
+
+var (
+	lengthBase  = [29]uint16{3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258}
+	lengthExtra = [29]uint8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}
+	distBase    = [30]uint16{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}
+)
+
+func symValue(kind, sym int) int {
+	switch kind {
+	case symLitLen:
+		switch {
+		case sym <= 256:
+			return sym
+		case sym < 257+len(lengthBase):
+			i := sym - 257
+			return lenFlag | int(lengthExtra[i])<<9 | int(lengthBase[i])
+		default:
+			return 257
+		}
+	case symDist:
+		if sym < len(distBase) {
+			extra := 0
+			if sym >= 4 {
+				extra = sym/2 - 1
+			}
+			return extra<<15 | int(distBase[sym])
+		}
+		return 0
+	}
+	return sym
 }
 
 // bitReader reads deflate bit streams from an io.ReaderAt starting at an
@@ -577,7 +597,7 @@ func (f *inflater) readHuffman() error {
 	for i := nclen; i < len(codeOrder); i++ {
 		f.codeBits[codeOrder[i]] = 0
 	}
-	if !f.h1.init(f.codeBits[:]) {
+	if !f.h1.init(f.codeBits[:], symRaw) {
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
 
@@ -628,7 +648,7 @@ func (f *inflater) readHuffman() error {
 			i++
 		}
 	}
-	if !f.h1.init(f.litBits[0:nlit]) || !f.h2.init(f.litBits[nlit:nlit+ndist]) {
+	if !f.h1.init(f.litBits[0:nlit], symLitLen) || !f.h2.init(f.litBits[nlit:nlit+ndist], symDist) {
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
 	if f.h1.min < f.litBits[256] {
@@ -638,9 +658,12 @@ func (f *inflater) readHuffman() error {
 }
 
 // huffmanBlock decodes one fixed or dynamic Huffman block. hd is nil for
-// fixed distance codes. This loop handles one symbol at a time with full
+// fixed distance codes. top and hd must be built with symLitLen and symDist. This loop handles one symbol at a time with full
 // input checks; the fast loops take over while input and output have room.
 func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
+	if hd == nil {
+		hd = &fixedDistDecoder
+	}
 	for {
 		var done bool
 		var err error
@@ -659,8 +682,6 @@ func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 		if err != nil {
 			return err
 		}
-		var length int
-		var n uint
 		switch {
 		case v < 256:
 			if f.bw != nil {
@@ -679,67 +700,25 @@ func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 			continue
 		case v == 256:
 			return f.flush()
-		case v < 265:
-			length = v - (257 - 3)
-			n = 0
-		case v < 269:
-			length = v*2 - (265*2 - 11)
-			n = 1
-		case v < 273:
-			length = v*4 - (269*4 - 19)
-			n = 2
-		case v < 277:
-			length = v*8 - (273*8 - 35)
-			n = 3
-		case v < 281:
-			length = v*16 - (277*16 - 67)
-			n = 4
-		case v < 285:
-			length = v*32 - (281*32 - 131)
-			n = 5
-		case v < maxNumLit:
-			length = 258
-			n = 0
-		default:
+		case v < lenFlag:
 			return flate.CorruptInputError(f.br.nextSrc)
 		}
-		if n > 0 {
-			extra, err := f.br.readBits(n)
-			if err != nil {
-				return err
-			}
-			length += int(extra)
+		extra, err := f.br.readBits(uint(v>>9) & 7)
+		if err != nil {
+			return err
 		}
-		var dist int
-		if hd == nil {
-			// Fixed distance codes are encoded as 5-bit reversed codes.
-			for f.br.nb < 5 {
-				if err := f.br.moreBits(); err != nil {
-					return err
-				}
-			}
-			dist = int(bits.Reverse8(uint8(f.br.b&0x1F) << 3))
-			f.br.consume(5)
-		} else {
-			if dist, err = f.br.huffSym(hd); err != nil {
-				return err
-			}
+		length := v&511 + int(extra)
+		dv, err := f.br.huffSym(hd)
+		if err != nil {
+			return err
 		}
-		switch {
-		case dist < 4:
-			dist++
-		case dist < maxNumDist:
-			nb := uint(dist-2) >> 1
-			extra := (dist & 1) << nb
-			extraBits, err := f.br.readBits(nb)
-			if err != nil {
-				return err
-			}
-			extra |= int(extraBits)
-			dist = 1<<(nb+1) + 1 + extra
-		default:
+		if dv&0x7fff == 0 {
 			return flate.CorruptInputError(f.br.nextSrc)
 		}
+		if extra, err = f.br.readBits(uint(dv >> 15)); err != nil {
+			return err
+		}
+		dist := dv&0x7fff + int(extra)
 		if f.bw != nil {
 			if err := f.bw.copyMatch(dist, length); err != nil {
 				return err
@@ -838,9 +817,6 @@ func (f *inflater) dataBlock() error {
 // returns not done (state written back) when input runs short, leaving the
 // rest to the checked loop.
 func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
-	if hd == nil {
-		hd = &fixedDistDecoder
-	}
 	br, bw := f.br, f.bw
 	buf := br.buf[:br.bufLen]
 	off := int(br.nextSrc - br.bufOff)
@@ -899,14 +875,12 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			done = true
 			break
 		}
-		v -= 257
-		if v >= uint32(len(lengthTab)) {
+		if v < lenFlag {
 			err = errCorrupt
 			break
 		}
-		lt := lengthTab[v]
-		eb := uint(lt & 0xff)
-		length := int(lt>>8) + int(b&(1<<eb-1))
+		eb := uint(v>>9) & 7
+		length := int(v&511) + int(b&(1<<eb-1))
 		b >>= eb
 		nb -= eb
 
@@ -916,16 +890,15 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		ds := e >> huffmanValueShift
-		if n == 0 || ds >= maxNumDist {
+		dv := e >> huffmanValueShift
+		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
 		b >>= n
 		nb -= n
-		dt := distTab[ds]
-		eb = uint(dt & 0xff)
-		dist := int(dt>>8) + int(b&(1<<eb-1))
+		eb = uint(dv >> 15)
+		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
 		b >>= eb
 		nb -= eb
 
@@ -981,9 +954,6 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 // fastDict is fastBytes for dictionary output: literals and matches that
 // fit before the ring's end are written inline, the rest go through copyDict.
 func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
-	if hd == nil {
-		hd = &fixedDistDecoder
-	}
 	br, dd := f.br, &f.dict
 	buf := br.buf[:br.bufLen]
 	off := int(br.nextSrc - br.bufOff)
@@ -1041,14 +1011,12 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			done = true
 			break
 		}
-		v -= 257
-		if v >= uint32(len(lengthTab)) {
+		if v < lenFlag {
 			err = errCorrupt
 			break
 		}
-		lt := lengthTab[v]
-		eb := uint(lt & 0xff)
-		length := int(lt>>8) + int(b&(1<<eb-1))
+		eb := uint(v>>9) & 7
+		length := int(v&511) + int(b&(1<<eb-1))
 		b >>= eb
 		nb -= eb
 
@@ -1058,16 +1026,15 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		ds := e >> huffmanValueShift
-		if n == 0 || ds >= maxNumDist {
+		dv := e >> huffmanValueShift
+		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
 		b >>= n
 		nb -= n
-		dt := distTab[ds]
-		eb = uint(dt & 0xff)
-		dist := int(dt>>8) + int(b&(1<<eb-1))
+		eb = uint(dv >> 15)
+		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
 		b >>= eb
 		nb -= eb
 
