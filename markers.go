@@ -73,16 +73,21 @@ func putOutBuf(b []byte) {
 }
 
 // markerSpan describes a patch to apply to chunk output before it is
-// returned to the caller. Window references (src < 0) copy bytes from the
-// preceding 32 KiB window starting at index win. Output references (src >= 0)
-// copy bytes from an earlier range of the same chunk output, with standard
-// LZ overlap doubling. Spans are sorted by dst and non-overlapping.
+// returned to the caller. src is the chunk-relative source position: window
+// references (src < 0) copy bytes from the preceding 32 KiB window starting at
+// index src+maxMatchOffset; output references (src >= 0) copy bytes from an
+// earlier range of the same chunk output, with standard LZ overlap doubling.
+// Spans are sorted by dst and non-overlapping. Fields are int32 because a
+// chunk can hold one span per ~10 output bytes; maxChunkOut bounds offsets.
 type markerSpan struct {
-	dst    int
-	win    int // window index when src < 0
-	src    int // chunk output offset when src >= 0; -1 for window spans
-	length int
+	dst, src, length int32
 }
+
+// maxChunkOut caps byteWriter output so span offsets fit in int32, leaving
+// headroom for the overshoot of one stored block before maxOut is checked.
+const maxChunkOut = 1<<31 - 1<<17
+
+func (s markerSpan) win() int { return int(s.src) + maxMatchOffset }
 
 type spanList struct {
 	spans []markerSpan
@@ -133,7 +138,7 @@ func (b *byteWriter) overlapsSpans(start int) bool {
 		return false
 	}
 	last := sp[len(sp)-1]
-	return last.dst+last.length > start
+	return int(last.dst+last.length) > start
 }
 
 // copyMatch appends length bytes copied from dist bytes back in the output.
@@ -156,13 +161,12 @@ func (b *byteWriter) copyMatch(dist, length int) error {
 		if pre > length {
 			pre = length
 		}
-		first := maxMatchOffset + n - dist
-		if first < 0 {
+		if maxMatchOffset+n-dist < 0 {
 			return fmt.Errorf("%w: match reaches before window start", ErrCorrupt)
 		}
 		b.ensureCap(pre)
 		b.out = b.out[:n+pre]
-		b.spans.add(markerSpan{dst: n, win: first, src: -1, length: pre})
+		b.spans.add(markerSpan{dst: int32(n), src: int32(n - dist), length: int32(pre)})
 		length -= pre
 		if length == 0 {
 			return nil
@@ -177,7 +181,7 @@ func (b *byteWriter) copyMatch(dist, length int) error {
 	b.ensureCap(length)
 	srcStart := n - dist
 	if b.overlapsSpans(srcStart) {
-		b.spans.add(markerSpan{dst: n, src: srcStart, length: length})
+		b.spans.add(markerSpan{dst: int32(n), src: int32(srcStart), length: int32(length)})
 	}
 	base := n
 	b.out = b.out[:base+length]
@@ -196,24 +200,18 @@ func (b *byteWriter) maxOutReached() bool {
 	return b.maxOut > 0 && len(b.out) > b.maxOut
 }
 
-// add appends a span, merging with the previous span when adjacent and
-// consistent. Spans arrive in increasing dst order.
+// add appends a span, merging with the previous span when both destination
+// and source continue it (the same LZ copy, split across matches) and both
+// read the same side of the chunk start. Spans arrive in increasing dst order.
 func (l *spanList) add(s markerSpan) {
 	if s.length <= 0 {
 		return
 	}
 	if n := len(l.spans); n > 0 {
 		p := &l.spans[n-1]
-		if p.dst+p.length == s.dst && p.src == s.src {
-			if p.src >= 0 {
-				if p.src+p.length == s.src {
-					p.length += s.length
-					return
-				}
-			} else if p.win+p.length == s.win {
-				p.length += s.length
-				return
-			}
+		if p.dst+p.length == s.dst && p.src+p.length == s.src && (p.src < 0) == (s.src < 0) {
+			p.length += s.length
+			return
 		}
 	}
 	l.spans = append(l.spans, s)
@@ -231,26 +229,28 @@ func (l *spanList) patch(window, out []byte) error {
 		window = window[len(window)-maxMatchOffset:]
 	}
 	validStart := maxMatchOffset - len(window)
-	for _, s := range l.spans {
-		if s.dst < 0 || s.length < 0 || s.dst+s.length > len(out) {
-			return fmt.Errorf("%w: span out of range (dst %d len %d, out %d)", ErrCorrupt, s.dst, s.length, len(out))
+	for _, sp := range l.spans {
+		d, src, n := int(sp.dst), int(sp.src), int(sp.length)
+		if d < 0 || n < 0 || d+n > len(out) {
+			return fmt.Errorf("%w: span out of range (dst %d len %d, out %d)", ErrCorrupt, d, n, len(out))
 		}
-		if s.src >= 0 {
-			if s.src < 0 || s.src >= s.dst {
-				return fmt.Errorf("%w: invalid copy span src %d dst %d", ErrCorrupt, s.src, s.dst)
+		if src >= 0 {
+			if src >= d {
+				return fmt.Errorf("%w: invalid copy span src %d dst %d", ErrCorrupt, src, d)
 			}
-			dst := out[s.dst : s.dst+s.length]
-			filled := copy(dst, out[s.src:s.dst])
-			for filled < s.length {
+			dst := out[d : d+n]
+			filled := copy(dst, out[src:d])
+			for filled < n {
 				filled += copy(dst[filled:], dst[:filled])
 			}
 			continue
 		}
-		if s.win < 0 || s.win+s.length > maxMatchOffset || s.win < validStart {
-			return fmt.Errorf("%w: unresolved marker %d (window %d)", ErrCorrupt, s.win, len(window))
+		win := sp.win()
+		if win < 0 || win+n > maxMatchOffset || win < validStart {
+			return fmt.Errorf("%w: unresolved marker %d (window %d)", ErrCorrupt, win, len(window))
 		}
-		from := s.win - validStart
-		copy(out[s.dst:s.dst+s.length], window[from:from+s.length])
+		from := win - validStart
+		copy(out[d:d+n], window[from:from+n])
 	}
 	return nil
 }
@@ -263,8 +263,8 @@ func (l *spanList) usedWindowIndices() []uint16 {
 		if s.src >= 0 {
 			continue
 		}
-		for i := 0; i < s.length; i++ {
-			used = append(used, uint16(s.win+i))
+		for i := 0; i < int(s.length); i++ {
+			used = append(used, uint16(s.win()+i))
 		}
 	}
 	if len(used) == 0 {

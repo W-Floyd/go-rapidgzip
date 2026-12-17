@@ -123,7 +123,7 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 // decodeSegment decodes a deflate segment into bytes, stopping at the first
 // block boundary at or after stopBit, or when a final block is reached.
-// maxOut limits the number of decoded bytes (0 disables). When mode is
+// maxOut limits the number of decoded bytes (0 means maxChunkOut). When mode is
 // not marksNone, block boundary positions/offsets are recorded.
 func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, mode markMode) *chunk {
 	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, mode, nil)
@@ -149,6 +149,9 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	hint := 64 << 10
 	if sc != nil && sc.outHint > hint {
 		hint = sc.outHint
+	}
+	if maxOut <= 0 || maxOut > maxChunkOut {
+		maxOut = maxChunkOut
 	}
 	bw := &byteWriter{out: getOutBuf(hint)[:0], spans: ch.spans, maxOut: maxOut}
 	defer func() {

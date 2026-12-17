@@ -45,10 +45,10 @@ func TestSparseUsedWindowEncoding(t *testing.T) {
 		window[i] = byte(i*31 + 7)
 	}
 	var l spanList
-	l.add(markerSpan{dst: 2, win: 5, src: -1, length: 1})
-	l.add(markerSpan{dst: 3, win: 100, src: -1, length: 1})
-	l.add(markerSpan{dst: 4, win: 5, src: -1, length: 1})
-	l.add(markerSpan{dst: 5, win: 20000, src: -1, length: 1})
+	l.add(markerSpan{dst: 2, src: 5 - maxMatchOffset, length: 1})
+	l.add(markerSpan{dst: 3, src: 100 - maxMatchOffset, length: 1})
+	l.add(markerSpan{dst: 4, src: 5 - maxMatchOffset, length: 1})
+	l.add(markerSpan{dst: 5, src: 20000 - maxMatchOffset, length: 1})
 	used := l.usedWindowIndices()
 	want := []uint16{5, 100, 20000}
 	if len(used) != len(want) {

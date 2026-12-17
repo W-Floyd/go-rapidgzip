@@ -17,8 +17,8 @@ func TestSpanListPatch(t *testing.T) {
 	var l spanList
 	out := make([]byte, 12)
 	// Window span at dst 0 len 3 from window index 32768-2 (validStart=0).
-	l.add(markerSpan{dst: 0, win: 32766, src: -1, length: 2})
-	l.add(markerSpan{dst: 2, win: 32767, src: -1, length: 1})
+	l.add(markerSpan{dst: 0, src: 32766 - maxMatchOffset, length: 2})
+	l.add(markerSpan{dst: 2, src: 32767 - maxMatchOffset, length: 1})
 	// Output span copying from prior placeholder span with overlap doubling.
 	l.add(markerSpan{dst: 4, src: 0, length: 8})
 	if err := l.patch(window, out); err != nil {
@@ -37,12 +37,12 @@ func TestSpanListPatch(t *testing.T) {
 func TestSpanUnresolvedErrors(t *testing.T) {
 	window := []byte("short")
 	var l spanList
-	l.add(markerSpan{dst: 0, win: 0, src: -1, length: 2})
+	l.add(markerSpan{dst: 0, src: 0 - maxMatchOffset, length: 2})
 	if err := l.patch(window, make([]byte, 2)); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("want ErrCorrupt, got %v", err)
 	}
 	var l2 spanList
-	l2.add(markerSpan{dst: 0, win: maxMatchOffset - 1, src: -1, length: 2})
+	l2.add(markerSpan{dst: 0, src: -1, length: 2})
 	if err := l2.patch(make([]byte, maxMatchOffset), make([]byte, 2)); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("want ErrCorrupt for overrun, got %v", err)
 	}
@@ -123,7 +123,7 @@ func makeRealisticPayload(seed int64, n int) []byte {
 }
 
 func TestBGZFRejectsSpan(t *testing.T) {
-	ch := &chunk{spans: spanList{spans: []markerSpan{{dst: 0, win: 5, src: -1, length: 1}}}}
+	ch := &chunk{spans: spanList{spans: []markerSpan{{dst: 0, src: 5 - maxMatchOffset, length: 1}}}}
 	ch.out = []byte{0}
 	if len(ch.spans.spans) == 0 {
 		t.Fatal("expected span")
