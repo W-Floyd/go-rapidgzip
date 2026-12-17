@@ -29,7 +29,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithWorkers(n)` | `GOMAXPROCS` | `1` forces sequential decoding; `0` means `GOMAXPROCS`. |
 | `WithChunkSize(n)` | `auto (256 KiB-4 MiB)` | Target decompressed size of each speculative chunk. `0` selects an automatic target from workers, stream size, and compressibility; a positive value overrides it. |
 | `WithMaxChunkRatio(n)` | `20` | Decompression-bomb guard (with a 64 MiB safety floor). |
-| `WithReadAhead(n)` | `2*Workers` | Chunks prefetched ahead of the consumer. |
+| `WithReadAhead(n)` | `2*Workers` | Chunks prefetched ahead of the consumer; bounds decoded data held for a slow consumer. |
 | `WithWindowSize(n)` | `32768` | LZ77 window recorded in index checkpoints. |
 | `WithIndexSpacing(n)` | `1 MiB` | Uncompressed spacing of generated checkpoints. |
 | `WithCacheSize(n)` | `64 MiB` | Byte budget of the decoded-chunk LRU cache. |

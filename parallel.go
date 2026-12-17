@@ -366,7 +366,7 @@ func (d *parDecoder) scheduleAhead() {
 		d.scheduleBGZF()
 		return
 	}
-	lookahead := d.opts.Workers + d.opts.ReadAhead + 1
+	lookahead := d.opts.ReadAhead
 	limit := d.curGrid + lookahead
 	if !d.ratioInit {
 		// Until the first chunk confirms the observed compression ratio,
@@ -432,7 +432,7 @@ func (d *parDecoder) scheduleAhead() {
 // every block is a standalone gzip member, each task is bounded exactly by
 // the block's trailer and starts with an empty decode window.
 func (d *parDecoder) scheduleBGZF() {
-	lookahead := d.opts.Workers + d.opts.ReadAhead + 1
+	lookahead := d.opts.ReadAhead
 	limit := d.curGrid + lookahead
 	for d.nextSched <= limit && d.nextSched < len(d.blocks) {
 		g := d.nextSched

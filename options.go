@@ -155,7 +155,8 @@ func WithChunkSize(n int) Option { return func(o *options) { o.ChunkSize = n } }
 func WithMaxChunkRatio(n int) Option { return func(o *options) { o.MaxChunkRatio = n } }
 
 // WithReadAhead sets the maximum number of chunks prefetched ahead of the
-// consumer. Default 2*workers (minimum 2).
+// consumer, which bounds the decoded data held for a slow consumer. Default
+// 2*workers (minimum 2); below the worker count, workers sit idle.
 func WithReadAhead(n int) Option { return func(o *options) { o.ReadAhead = n } }
 
 // WithWindowSize sets the LZ77 window in bytes recorded in index

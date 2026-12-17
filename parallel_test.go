@@ -2,6 +2,7 @@ package gzip
 
 import (
 	"bytes"
+	"compress/flate"
 	stdgzip "compress/gzip"
 	"errors"
 	"io"
@@ -650,5 +651,67 @@ func TestStreamModeChunkSizeFixed(t *testing.T) {
 	}
 	if got := parallelOf(r).dec.opts.ChunkSize; got != 1<<20 {
 		t.Fatalf("stream target %d, want 1 MiB", got)
+	}
+}
+
+// TestSlowConsumerHoldsReadAhead checks that a consumer that falls behind
+// holds about ReadAhead decoded chunks, whatever the stream size.
+func TestSlowConsumerHoldsReadAhead(t *testing.T) {
+	const workers, chunk = 4, 256 << 10
+	var comps [][]byte
+	for _, n := range []int{8 << 20, 32 << 20} {
+		var buf bytes.Buffer
+		w, _ := flate.NewWriter(&buf, 6)
+		_, _ = w.Write(fixtureChunk("realistic", 3, n))
+		_ = w.Close()
+		comps = append(comps, buf.Bytes())
+	}
+	for _, readAhead := range []int{1, 2, 0} {
+		ra := readAhead
+		if ra == 0 {
+			ra = 2 * workers
+		}
+		for _, comp := range comps {
+			opts := []Option{WithWorkers(workers), WithChunkSize(chunk),
+				WithLiveCheckpoints(func(Checkpoint) {}), WithLiveCheckpointWindows(false)}
+			if readAhead > 0 {
+				opts = append(opts, WithReadAhead(readAhead))
+			}
+			// Larger buffers pooled by other tests would be handed to these chunks.
+			ReleaseBuffers()
+			r, err := NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := parallelOf(r).dec
+			var peak int64
+			buf := make([]byte, 64<<10)
+			for {
+				_, err := r.Read(buf)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The slowest consumer: every scheduled chunk finishes first.
+				for _, pt := range d.pendingTasks {
+					<-pt.done
+				}
+				held := int64(cap(d.prevOut))
+				for _, pt := range d.pendingTasks {
+					if pt.ch != nil {
+						held += int64(cap(pt.ch.out)) + int64(cap(pt.ch.spans.spans))*elemSize[markerSpan]()
+					}
+				}
+				peak = max(peak, held)
+			}
+			_ = r.Close()
+			// Per chunk: an output buffer that may have doubled past its hint
+			// by a final deflate block, plus spans.
+			if bound := int64(ra+1) * 2 * int64(outHintFor(chunk)); peak > bound {
+				t.Errorf("readahead %d, %d bytes compressed: held %d bytes, want <= %d", ra, len(comp), peak, bound)
+			}
+		}
 	}
 }
