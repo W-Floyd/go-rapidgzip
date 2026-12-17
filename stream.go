@@ -76,10 +76,11 @@ func (b *readAheadBuffer) producer() {
 		}
 		b.mu.Unlock()
 
-		if len(cur) == cap(cur) {
+		// A pooled buffer may be larger than blockSize; maxBytes counts blocks.
+		if cur == nil || len(cur) >= b.blockSize {
 			cur = getOutBuf(b.blockSize)
 		}
-		n, err := b.r.Read(cur[len(cur):cap(cur)])
+		n, err := b.r.Read(cur[len(cur):b.blockSize])
 		b.mu.Lock()
 		if b.closed {
 			if len(cur) == 0 {
