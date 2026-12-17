@@ -275,6 +275,32 @@ func (br *bitReader) readBits(n uint) (uint32, error) {
 	return uint32(v), nil
 }
 
+// readBytes fills dst with whole bytes from a byte-aligned position: first
+// from the accumulator, then straight from the source buffer.
+func (br *bitReader) readBytes(dst []byte) error {
+	i := 0
+	for ; i < len(dst) && br.nb >= 8; i++ {
+		dst[i] = byte(br.b)
+		br.b >>= 8
+		br.nb -= 8
+	}
+	for i < len(dst) {
+		off := br.nextSrc - br.bufOff
+		if off < 0 || off >= int64(br.bufLen) {
+			if _, err := br.byteAt(br.nextSrc); err != nil {
+				br.bitPos += int64(i) * 8
+				return err
+			}
+			continue
+		}
+		c := copy(dst[i:], br.buf[off:br.bufLen])
+		i += c
+		br.nextSrc += int64(c)
+	}
+	br.bitPos += int64(len(dst)) * 8
+	return nil
+}
+
 func (br *bitReader) alignToByte() {
 	if r := uint(br.bitPos & 7); r != 0 {
 		br.consume(8 - r)
@@ -423,14 +449,8 @@ func (dd *dictDecoder) window(windowSize int) []byte {
 }
 
 // inflater decodes raw deflate blocks from a bitReader.
-type symbolRecorder interface {
-	literal(byte)
-	copyMatch(dist, length int)
-}
-
 type inflater struct {
 	br       *bitReader
-	rec      symbolRecorder
 	h1, h2   huffmanDecoder
 	litBits  [maxNumLit + maxNumDist]int
 	codeBits [numCodes]int
@@ -608,9 +628,6 @@ func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
 					return ErrTooLarge
 				}
 			} else {
-				if f.rec != nil {
-					f.rec.literal(byte(v))
-				}
 				f.dict.writeByte(byte(v))
 				if f.dict.availWrite() == 0 {
 					if err := f.flush(); err != nil {
@@ -694,9 +711,6 @@ func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
 		if dist > f.dict.histSize() {
 			return flate.CorruptInputError(f.br.nextSrc)
 		}
-		if f.rec != nil {
-			f.rec.copyMatch(dist, length)
-		}
 		lengthLeft := length
 		for lengthLeft > 0 {
 			cnt := f.dict.tryWriteCopy(dist, lengthLeft)
@@ -734,22 +748,20 @@ func (f *inflater) dataBlock() error {
 	if uint16(nln) != uint16(^n) {
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
-	remaining := n
 	if f.bw != nil {
-		for remaining > 0 {
-			b, err := f.br.readBits(8)
-			if err != nil {
-				return err
-			}
-			f.bw.literal(byte(b))
-			remaining--
+		f.bw.ensureCap(n)
+		start := len(f.bw.out)
+		f.bw.out = f.bw.out[:start+n]
+		if err := f.br.readBytes(f.bw.out[start:]); err != nil {
+			f.bw.out = f.bw.out[:start]
+			return err
 		}
 		if f.bw.maxOutReached() {
 			return ErrTooLarge
 		}
 		return nil
 	}
-	for remaining > 0 {
+	for remaining := n; remaining > 0; {
 		space := f.dict.availWrite()
 		if space == 0 {
 			if err := f.flush(); err != nil {
@@ -758,17 +770,10 @@ func (f *inflater) dataBlock() error {
 			continue
 		}
 		take := min(space, remaining)
-		for i := 0; i < take; i++ {
-			b, err := f.br.readBits(8)
-			if err != nil {
-				return err
-			}
-			if f.rec != nil {
-				f.rec.literal(byte(b))
-			}
-			f.dict.hist[f.dict.wrPos] = byte(b)
-			f.dict.wrPos++
+		if err := f.br.readBytes(f.dict.hist[f.dict.wrPos : f.dict.wrPos+take]); err != nil {
+			return err
 		}
+		f.dict.wrPos += take
 		remaining -= take
 		if f.dict.availWrite() == 0 {
 			if err := f.flush(); err != nil {
