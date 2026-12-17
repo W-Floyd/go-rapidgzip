@@ -6,29 +6,18 @@ Run `./scripts/update-benchmarks.sh` to regenerate this section.
 - Go: `go version go1.27.4 darwin/arm64`
 - Platform: `darwin/arm64`
 - CPU: Apple M4 Max
-- `-benchtime=2s -count=3`
+- `-benchtime=2s -count=1`
 
 | benchmark | ns/op | MB/s | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| BenchmarkStdlibGzipDecode | 19874112 | 422.09 | 181335 | 1395 |
-| BenchmarkStdlibGzipDecode | 19949690 | 420.49 | 181313 | 1395 |
-| BenchmarkStdlibGzipDecode | 19887419 | 421.80 | 181314 | 1395 |
-| BenchmarkStdlibFlateDecode | 20036820 | 418.66 | 180638 | 1394 |
-| BenchmarkStdlibFlateDecode | 19782737 | 424.04 | 180608 | 1394 |
-| BenchmarkStdlibFlateDecode | 19672118 | 426.42 | 180624 | 1394 |
-| BenchmarkSequentialDecode | 17177879 | 488.34 | 6970702 | 327 |
-| BenchmarkSequentialDecode | 17017956 | 492.93 | 6970704 | 327 |
-| BenchmarkSequentialDecode | 17102876 | 490.48 | 6970708 | 327 |
-| BenchmarkParallelDecode | 24927162 | 336.52 | 47195566 | 284 |
-| BenchmarkParallelDecode | 25191191 | 333.00 | 48014885 | 285 |
-| BenchmarkParallelDecode | 25330032 | 331.17 | 48366362 | 285 |
-| BenchmarkIndexedReadAt | 60528 | 1082.74 | 147029 | 1 |
-| BenchmarkIndexedReadAt | 60927 | 1075.65 | 148124 | 1 |
-| BenchmarkIndexedReadAt | 61579 | 1064.25 | 149194 | 1 |
-| BenchmarkParallelDecodeFile | 26446624 | 317.19 | 89622555 | 613 |
-| BenchmarkParallelDecodeFile | 26438083 | 317.29 | 91971313 | 609 |
-| BenchmarkParallelDecodeFile | 26514049 | 316.38 | 87790449 | 607 |
+| BenchmarkStdlibGzipDecode | 19876748 | 422.03 | 181383 | 1395 |
+| BenchmarkStdlibFlateDecode | 19266577 | 435.40 | 180602 | 1394 |
+| BenchmarkSequentialDecode | 17136939 | 489.50 | 6970742 | 327 |
+| BenchmarkParallelDecode | 25180143 | 333.14 | 47308312 | 285 |
+| BenchmarkIndexedReadAt | 59808 | 1095.77 | 148482 | 1 |
+| BenchmarkParallelDecodeFile | 26581923 | 315.58 | 88158123 | 610 |
 <!-- BENCHMARKS:END -->
+
 
 
 
