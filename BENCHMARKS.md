@@ -90,12 +90,12 @@ adaptive compressed grid that targets `ChunkSize` uncompressed bytes per chunk
 
 | ChunkSize | 1 worker | 2 workers | 4 workers | 8 workers |
 | --- | ---: | ---: | ---: | ---: |
-| 256 KiB | 475 | 301 | 593 | 1151 |
-| 512 KiB | 473 | 443 | 866 | 1668 |
-| 1024 KiB | 474 | 596 | 1131 | 2089 |
-| 2048 KiB | 472 | 679 | 1299 | 2292 |
-| 3072 KiB | 468 | 714 | 1387 | 2526 |
-| 4096 KiB | 469 | 740 | 1424 | 2560 |
+| 256 KiB | 500 | 309 | 602 | 1176 |
+| 512 KiB | 493 | 454 | 889 | 1718 |
+| 1024 KiB | 492 | 616 | 1166 | 2190 |
+| 2048 KiB | 491 | 713 | 1358 | 2413 |
+| 3072 KiB | 488 | 755 | 1460 | 2654 |
+| 4096 KiB | 491 | 778 | 1495 | 2691 |
 
 Smaller chunks make the compressed grid adapt faster (better parallelism at
 2 workers) but increase per-chunk scheduling and buffer overhead, so larger
