@@ -134,10 +134,14 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 			continue
 		}
 
-		o := hist[:end+8]
+		o := hist[:wrPos+fastDictSlack]
 		switch {
 		case dist >= 8:
-			for i := 0; i < length; i += 8 {
+
+			ustore64(o, wrPos, uload64(o, src))
+			ustore64(o, wrPos+8, uload64(o, src+8))
+			ustore64(o, wrPos+16, uload64(o, src+16))
+			for i := 24; i < length; i += 8 {
 				ustore64(o, wrPos+i, uload64(o, src+i))
 			}
 		case dist == 1:
@@ -288,11 +292,15 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 			continue
 		}
 
-		o := out[:pos+length+8]
+		o := out[:pos+fastDictSlack]
 		out = out[:pos+length]
 		switch {
 		case dist >= 8:
-			for i := 0; i < length; i += 8 {
+
+			ustore64(o, pos, uload64(o, src))
+			ustore64(o, pos+8, uload64(o, src+8))
+			ustore64(o, pos+16, uload64(o, src+16))
+			for i := 24; i < length; i += 8 {
 				ustore64(o, pos+i, uload64(o, src+i))
 			}
 		case dist == 1:

@@ -1050,13 +1050,17 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			continue
 		}
 		// The loop top leaves 2*258 bytes of capacity, so word copies may
-		// spill up to 7 bytes past the match into unused capacity. This is
+		// spill past the match into unused capacity. This is
 		// lzCopy inlined by hand: the call costs ~10% on text.
-		o := out[:pos+length+8]
+		o := out[:pos+fastDictSlack]
 		out = out[:pos+length]
 		switch {
 		case dist >= 8:
-			for i := 0; i < length; i += 8 {
+			// Most matches are short: three words unconditionally.
+			store64(o, pos, load64(o, src))
+			store64(o, pos+8, load64(o, src+8))
+			store64(o, pos+16, load64(o, src+16))
+			for i := 24; i < length; i += 8 {
 				store64(o, pos+i, load64(o, src+i))
 			}
 		case dist == 1:
@@ -1216,10 +1220,14 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			continue
 		}
 		// lzCopy inlined by hand, as in fastBytes.
-		o := hist[:end+8]
+		o := hist[:wrPos+fastDictSlack]
 		switch {
 		case dist >= 8:
-			for i := 0; i < length; i += 8 {
+			// Most matches are short: three words unconditionally.
+			store64(o, wrPos, load64(o, src))
+			store64(o, wrPos+8, load64(o, src+8))
+			store64(o, wrPos+16, load64(o, src+16))
+			for i := 24; i < length; i += 8 {
 				store64(o, wrPos+i, load64(o, src+i))
 			}
 		case dist == 1:
@@ -1245,7 +1253,8 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	return done, err
 }
 
-// fastDictSlack is the longest match plus a word of copy overshoot.
+// fastDictSlack is the longest match plus a word of copy overshoot, which
+// also covers the three words a short match copies unconditionally.
 const fastDictSlack = 258 + 8
 
 var errCorrupt = errors.New("corrupt")
