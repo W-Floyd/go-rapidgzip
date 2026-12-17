@@ -77,6 +77,19 @@ func (ch *chunk) finalizeOutput() {
 	}
 }
 
+// MarkMode controls whether block-boundary marks are recorded during chunk
+// decoding and for what purpose.
+type MarkMode uint8
+
+const (
+	// MarksNone records no block marks.
+	MarksNone MarkMode = iota
+	// MarksIndex records marks for index checkpoint capture.
+	MarksIndex
+	// MarksLive records marks for live checkpoint callbacks.
+	MarksLive
+)
+
 // decodeScratch holds per-worker buffers reused across speculative chunks.
 type decodeScratch struct {
 	bitBuf  []byte
@@ -111,15 +124,15 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 // decodeSegment decodes a deflate segment into bytes, stopping at the first
 // block boundary at or after stopBit, or when a final block is reached.
-// maxOut limits the number of decoded bytes (0 disables). When recordMarks
-// is set, block boundary positions/offsets are recorded for index capture.
-func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool) *chunk {
-	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, recordMarks, nil)
+// maxOut limits the number of decoded bytes (0 disables). When markMode is
+// not MarksNone, block boundary positions/offsets are recorded.
+func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, markMode MarkMode) *chunk {
+	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, markMode, nil)
 }
 
 // decodeSegmentScratch is decodeSegment with reusable per-worker scratch
 // buffers (may be nil).
-func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, recordMarks bool, sc *decodeScratch) *chunk {
+func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, markMode MarkMode, sc *decodeScratch) *chunk {
 	ch := getChunk()
 	ch.startBit = startBit
 	var marks []blockMark
@@ -161,7 +174,7 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		return ch
 	}
 	for {
-		if recordMarks {
+		if markMode != MarksNone {
 			marks = append(marks, blockMark{bitPos: inf.br.bitPos, out: len(bw.out)})
 		}
 		if err := inf.nextBlock(); err != nil {

@@ -52,6 +52,7 @@ type parDecoder struct {
 	readAhead int
 
 	keepIndex bool
+	markMode  MarkMode
 	ix        *Index
 	lastPoint int64
 	needFirst bool
@@ -126,6 +127,15 @@ func resolveAutoChunk(workers int, estUnc int64, target int, ratio float64, rati
 		target = autoChunkMax
 	}
 	return target
+}
+
+// markModeFor selects what block marks the decoder needs to keep for the
+// given options and attached index.
+func markModeFor(opts Options, ix *Index) MarkMode {
+	if opts.KeepIndex && ix != nil {
+		return MarksIndex
+	}
+	return MarksNone
 }
 
 func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {
@@ -214,6 +224,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		histMax:      histMax,
 		readAhead:    opts.ReadAhead,
 		keepIndex:    opts.KeepIndex && ix != nil,
+		markMode:     markModeFor(opts, ix),
 		ix:           ix,
 		ctx:          ctx,
 		cancel:       cancel,
@@ -306,7 +317,7 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if sc.outHint > d.maxOut {
 		sc.outHint = d.maxOut
 	}
-	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.keepIndex, sc)
+	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.markMode, sc)
 	t.ch.finalizeOutput()
 }
 
@@ -497,7 +508,7 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 				return nil, io.EOF
 			}
 			b := d.blocks[g]
-			ch = decodeSegmentScratch(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, 0, d.maxOut, d.keepIndex, &d.serialScratch)
+			ch = decodeSegmentScratch(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, 0, d.maxOut, d.markMode, &d.serialScratch)
 		} else {
 			stopBit := d.gridBit(g + 1)
 			if d.size >= 0 && stopBit > d.size*8 {
@@ -511,7 +522,7 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 					targetOut = min(autoChunkProbe, d.opts.ChunkSize)
 				}
 			}
-			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, targetOut, d.maxOut, d.keepIndex, &d.serialScratch)
+			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, targetOut, d.maxOut, d.markMode, &d.serialScratch)
 		}
 		if ch.err != nil {
 			return nil, ch.err
