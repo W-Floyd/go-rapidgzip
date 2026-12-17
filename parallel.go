@@ -51,7 +51,7 @@ type parDecoder struct {
 	readAhead int
 
 	keepIndex      bool
-	markMode       MarkMode
+	markMode       markMode
 	ix             *Index
 	lastPoint      int64
 	needFirst      bool
@@ -133,14 +133,14 @@ func resolveAutoChunk(workers int, estUnc int64, target int, ratio float64, rati
 
 // markModeFor selects what block marks the decoder needs to keep for the
 // given options and attached index.
-func markModeFor(opts Options, ix *Index) MarkMode {
+func markModeFor(opts Options, ix *Index) markMode {
 	if opts.KeepIndex && ix != nil {
-		return MarksIndex
+		return marksIndex
 	}
 	if opts.LiveCheckpoints != nil {
-		return MarksLive
+		return marksLive
 	}
-	return MarksNone
+	return marksNone
 }
 
 func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {

@@ -106,7 +106,7 @@ func TestMaxOutGuardOvershootBounded(t *testing.T) {
 		stored[i] = byte(x >> 24)
 	}
 	comp := rawDeflateStreamFromGzip(t, stored, 0)
-	ch := decodeSegmentScratch(bytes.NewReader(comp), int64(len(comp)), 0, 0, 0, maxOut, MarksNone, nil)
+	ch := decodeSegmentScratch(bytes.NewReader(comp), int64(len(comp)), 0, 0, 0, maxOut, marksNone, nil)
 	if !errors.Is(ch.err, ErrTooLarge) {
 		t.Fatalf("stored: err = %v, want ErrTooLarge", ch.err)
 	}
@@ -118,7 +118,7 @@ func TestMaxOutGuardOvershootBounded(t *testing.T) {
 	// compress to a literal-only block, so the guard fires on literal count.
 	inflated := bytes.Repeat([]byte("ab"), (maxOut/2)+200)
 	comp = rawDeflateStreamFromGzip(t, inflated, flate.DefaultCompression)
-	ch = decodeSegmentScratch(bytes.NewReader(comp), int64(len(comp)), 0, 0, 0, maxOut, MarksNone, nil)
+	ch = decodeSegmentScratch(bytes.NewReader(comp), int64(len(comp)), 0, 0, 0, maxOut, marksNone, nil)
 	if !errors.Is(ch.err, ErrTooLarge) {
 		t.Fatalf("huffman: err = %v, want ErrTooLarge", ch.err)
 	}

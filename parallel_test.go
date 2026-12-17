@@ -96,7 +96,7 @@ func TestMarkerDecodeAndWindow(t *testing.T) {
 				continue
 			}
 			// Decode a single block from this boundary in marker mode.
-			ch := decodeSegment(bytes.NewReader(def), int64(len(def)), b.bitPos, b.bitPos+1, 0, MarksNone)
+			ch := decodeSegment(bytes.NewReader(def), int64(len(def)), b.bitPos, b.bitPos+1, 0, marksNone)
 			if ch.err != nil {
 				t.Fatalf("level %d bit %d: decode: %v", level, b.bitPos, ch.err)
 			}

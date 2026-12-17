@@ -77,17 +77,17 @@ func (ch *chunk) finalizeOutput() {
 	}
 }
 
-// MarkMode controls whether block-boundary marks are recorded during chunk
+// markMode controls whether block-boundary marks are recorded during chunk
 // decoding and for what purpose.
-type MarkMode uint8
+type markMode uint8
 
 const (
-	// MarksNone records no block marks.
-	MarksNone MarkMode = iota
-	// MarksIndex records marks for index checkpoint capture.
-	MarksIndex
-	// MarksLive records marks for live checkpoint callbacks.
-	MarksLive
+	// marksNone records no block marks.
+	marksNone markMode = iota
+	// marksIndex records marks for index checkpoint capture.
+	marksIndex
+	// marksLive records marks for live checkpoint callbacks.
+	marksLive
 )
 
 // decodeScratch holds per-worker buffers reused across speculative chunks.
@@ -124,15 +124,15 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 // decodeSegment decodes a deflate segment into bytes, stopping at the first
 // block boundary at or after stopBit, or when a final block is reached.
-// maxOut limits the number of decoded bytes (0 disables). When markMode is
-// not MarksNone, block boundary positions/offsets are recorded.
-func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, markMode MarkMode) *chunk {
-	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, markMode, nil)
+// maxOut limits the number of decoded bytes (0 disables). When mode is
+// not marksNone, block boundary positions/offsets are recorded.
+func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, mode markMode) *chunk {
+	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, mode, nil)
 }
 
 // decodeSegmentScratch is decodeSegment with reusable per-worker scratch
 // buffers (may be nil).
-func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, markMode MarkMode, sc *decodeScratch) *chunk {
+func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, mode markMode, sc *decodeScratch) *chunk {
 	ch := getChunk()
 	ch.startBit = startBit
 	var marks []blockMark
@@ -174,7 +174,7 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		return ch
 	}
 	for {
-		if markMode != MarksNone {
+		if mode != marksNone {
 			marks = append(marks, blockMark{bitPos: inf.br.bitPos, out: len(bw.out)})
 		}
 		if err := inf.nextBlock(); err != nil {
