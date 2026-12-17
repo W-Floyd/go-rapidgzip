@@ -95,7 +95,6 @@ type decodeScratch struct {
 	bitBuf  []byte
 	marks   []blockMark
 	findBuf []byte
-	taint   []outRange
 	outHint int // initial output buffer capacity hint for the next chunk
 }
 
@@ -137,11 +136,9 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	ch.startBit = startBit
 	var marks []blockMark
 	var bitBuf []byte
-	var taint []outRange
 	if sc != nil {
 		marks = sc.marks[:0]
 		bitBuf = sc.bitBuf
-		taint = sc.taint[:0]
 	}
 	{
 		var b [1]byte
@@ -153,15 +150,10 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	if sc != nil && sc.outHint > hint {
 		hint = sc.outHint
 	}
-	// Text-like data taints nearly every match, so a chunk can hold hundreds
-	// of thousands of spans: reuse span and taint storage across chunks.
-	bw := &byteWriter{out: getOutBuf(hint)[:0], spans: ch.spans, taint: taint, maxOut: maxOut}
+	bw := &byteWriter{out: getOutBuf(hint)[:0], spans: ch.spans, maxOut: maxOut}
 	defer func() {
 		ch.out = bw.out
 		ch.spans = bw.spans
-		if sc != nil && cap(bw.taint) <= maxPooledTaintCap {
-			sc.taint = bw.taint
-		}
 	}()
 	br := newBitReaderBuf(ra, size, startBit, bitBuf)
 	inf := &inflater{

@@ -3,7 +3,6 @@ package gzip
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"sync"
 )
 
@@ -11,9 +10,8 @@ import (
 // preceding a chunk: relative to chunk output position n, a source at
 // chunk-relative position p = n-dist maps to win = maxMatchOffset + p.
 const (
-	maxPooledOutCap   = 8 << 20 // bytes
-	maxPooledSpanCap  = 1 << 18 // spans
-	maxPooledTaintCap = 1 << 18 // ranges
+	maxPooledOutCap  = 8 << 20 // bytes
+	maxPooledSpanCap = 1 << 18 // spans
 )
 
 // outFree is a bounded LIFO free list for chunk output buffers. Unlike
@@ -90,21 +88,12 @@ type spanList struct {
 	spans []markerSpan
 }
 
-// outRange is a half-open [start, end) range of chunk output bytes that
-// contain placeholders and therefore require patching (or derived bytes that
-// must be re-copied from patched data).
-type outRange struct {
-	start int
-	end   int
-}
-
 // byteWriter is the byte-native parallel chunk output. Literals and matches
 // fully internal to the chunk are written directly; matches crossing the
 // chunk start or touching placeholder bytes record a markerSpan.
 type byteWriter struct {
 	out      []byte
 	spans    spanList
-	taint    []outRange
 	maxOut   int
 	litCount uint32
 }
@@ -134,68 +123,17 @@ func (b *byteWriter) ensureCap(extra int) {
 	b.out = nd
 }
 
-func (b *byteWriter) addSpan(s markerSpan) {
-	b.spans.add(s)
-	b.taint = appendRange(b.taint, outRange{s.dst, s.dst + s.length})
-}
-
-// appendRange inserts [start, end) into sorted, merged ranges. New ranges are
-// always to the right of existing ones during decode, but handle general
-// insertion for safety.
-func appendRange(rs []outRange, r outRange) []outRange {
-	if r.start >= r.end {
-		return rs
-	}
-	if len(rs) == 0 || r.start >= rs[len(rs)-1].end {
-		if len(rs) > 0 && r.start <= rs[len(rs)-1].end {
-			rs[len(rs)-1].end = r.end
-			return rs
-		}
-		return append(rs, r)
-	}
-	i := 0
-	for i < len(rs) && rs[i].end < r.start {
-		i++
-	}
-	if i == len(rs) {
-		return append(rs, r)
-	}
-	if r.start > rs[i].start {
-		r.start = rs[i].start
-	}
-	if r.end < rs[i].end {
-		r.end = rs[i].end
-	}
-	j := i + 1
-	for j < len(rs) && rs[j].start <= r.end {
-		if rs[j].end > r.end {
-			r.end = rs[j].end
-		}
-		j++
-	}
-	rs[i] = r
-	copy(rs[i+1:], rs[j:])
-	return rs[:len(rs)-(j-i-1)]
-}
-
-// overlapsTaint reports whether [start, end) intersects any taint range.
-// The ranges are sorted and non-overlapping, so binary search is safe and
-// keeps the check O(log n) when a chunk accumulates many taint ranges.
-func (b *byteWriter) overlapsTaint(start, end int) bool {
-	if start >= end || len(b.taint) == 0 {
+// overlapsSpans reports whether output bytes from start onward hold
+// placeholder or derived bytes, i.e. intersect a span's destination. Spans
+// are sorted by dst, non-overlapping and end at or before len(out), so the
+// last span decides.
+func (b *byteWriter) overlapsSpans(start int) bool {
+	sp := b.spans.spans
+	if len(sp) == 0 {
 		return false
 	}
-	// Match sources sit just behind the write position, so the last range
-	// usually decides.
-	last := b.taint[len(b.taint)-1]
-	if last.end <= start {
-		return false
-	}
-	if last.start < end {
-		return true
-	}
-	i := sort.Search(len(b.taint), func(i int) bool { return b.taint[i].end > start })
-	return i < len(b.taint) && b.taint[i].start < end
+	last := sp[len(sp)-1]
+	return last.dst+last.length > start
 }
 
 // copyMatch appends length bytes copied from dist bytes back in the output.
@@ -224,7 +162,7 @@ func (b *byteWriter) copyMatch(dist, length int) error {
 		}
 		b.ensureCap(pre)
 		b.out = b.out[:n+pre]
-		b.addSpan(markerSpan{dst: n, win: first, src: -1, length: pre})
+		b.spans.add(markerSpan{dst: n, win: first, src: -1, length: pre})
 		length -= pre
 		if length == 0 {
 			return nil
@@ -238,8 +176,8 @@ func (b *byteWriter) copyMatch(dist, length int) error {
 	}
 	b.ensureCap(length)
 	srcStart := n - dist
-	if b.overlapsTaint(srcStart, n) {
-		b.addSpan(markerSpan{dst: n, src: srcStart, length: length})
+	if b.overlapsSpans(srcStart) {
+		b.spans.add(markerSpan{dst: n, src: srcStart, length: length})
 	}
 	base := n
 	b.out = b.out[:base+length]
