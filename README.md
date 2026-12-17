@@ -181,9 +181,10 @@ the Go suite uses an 8 MiB mixed payload, and the rapidgzip / Klaus Post
 comparisons use a 1024 MiB realistic payload with deflate block flushes every
 64 KiB.
 
-On that 1024 MiB fixture the in-process library reaches ~491 MB/s at 1 worker,
-~1165 MB/s at 4 workers and ~2175 MB/s at 8 workers (CLI: ~453 MB/s at 1
-worker, scaling to ~1101 MB/s at 4 and ~2028 MB/s at 8).
+On that 1024 MiB fixture the in-process library reaches ~750 MB/s at 1 worker,
+~2660 MB/s at 4 workers and ~4900 MB/s at 8 workers (CLI: ~690 MB/s at 1
+worker, scaling to ~2500 MB/s at 4 and ~4590 MB/s at 8), ahead of
+`rapidgzip` 0.16.2 at every worker count.
 
 \* Go's default compressor emits very large single deflate blocks for the
 8 MiB synthetic payload, limiting splittable parallelism; inputs with more
