@@ -160,22 +160,20 @@ go run ./cmd/rgz decode -p 4 -o out.bin file.gz
 
 ## Benchmarks
 
-Run `./scripts/update-benchmarks.sh` to run the benchmark suite (including
-`compress/gzip` and `compress/flate` baselines) and refresh the generated
-results in [BENCHMARKS.md](BENCHMARKS.md). Set `BENCHTIME` / `COUNT` to adjust
-`-benchtime` / `-count`. Run `./scripts/bench-rapidgzip.sh` for a matched comparison against
-`rapidgzip` (via `uvx`): both CLIs (`rgz decode -p N` vs `rapidgzip -d -P N`,
-interleaved samples) and in-process libraries (Go benchmark vs Python
-`rapidgzip.RapidgzipFile`) decode the same generated multi-block fixture, and
-the result is written to [BENCHMARKS.md](BENCHMARKS.md). Configure the fixture
-with `BENCH_SIZE_MB`, `BENCH_BLOCK_KIB`, and `BENCH_CORPUS` (defaults 64 MiB,
-64 KiB flushes, `mixed`; `realistic` builds a mixed nginx-log / JSON / CSV /
-source-text / binary-blob corpus).
+`cd benchmarks && go run . all` regenerates [BENCHMARKS.md](BENCHMARKS.md);
+name one section to run just that:
 
-Run `./scripts/bench-klauspost.sh` for a matched comparison against
-`github.com/klauspost/compress/gzip` and `github.com/klauspost/pgzip` on the
-same fixture. That benchmark lives in its own module (`benchmarks/klauspost`)
-so the root module stays dependency-free.
+- `go`: the root package's Go benchmarks, with `compress/gzip` and
+  `compress/flate` baselines (`-benchtime`, `-count`).
+- `chunksize`: the `ChunkSize` sweep and auto-tune on a generated 1 GiB fixture.
+- `decoders`: go-rapidgzip against `compress/gzip`, klauspost/compress and
+  pgzip in-process; libdeflate, the system `gzip`, `igzip`, `pigz` and
+  `rapidgzip` CLIs when on PATH; and zlib-ng, ISA-L and rapidgzip's library
+  through a small Python shim under `uvx` when available (`-workers`, `-size`,
+  `-corpora`, `-fixture label=path`).
+
+`-h` after a section lists its flags. The command lives in its own module
+(`benchmarks`) so the root module stays dependency-free.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers:
 the Go suite uses an 8 MiB mixed payload, and the rapidgzip / Klaus Post

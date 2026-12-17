@@ -6,13 +6,14 @@ import (
 	stdgzip "compress/gzip"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/W-Floyd/go-rapidgzip/internal/benchdata"
 )
 
 func envInt(name string, def int) int {
@@ -27,84 +28,8 @@ func envInt(name string, def int) int {
 	return n
 }
 
-// fixtureChunk builds deterministic payload bytes for the requested corpus.
 func fixtureChunk(corpus string, seed int64, n int) []byte {
-	switch corpus {
-	case "text":
-		out := make([]byte, 0, n)
-		rng := rand.New(rand.NewSource(seed))
-		levels := []string{"INFO", "WARN", "ERROR", "DEBUG"}
-		for len(out) < n {
-			out = append(out, fmt.Sprintf("2026-12-16T20:%02d:%02d %s request id=%d latency=%dms path=/api/v1/items/%d\n",
-				rng.Intn(60), rng.Intn(60), levels[rng.Intn(len(levels))],
-				rng.Intn(1<<20), rng.Intn(500), rng.Intn(10000))...)
-		}
-		return out[:n]
-	case "random":
-		out := make([]byte, n)
-		rng := rand.New(rand.NewSource(seed))
-		for i := range out {
-			out[i] = byte(rng.Intn(256))
-		}
-		return out
-	case "realistic":
-		return fixtureChunkRealistic(seed, n)
-	default: // mixed
-		return makePayload(seed, n)
-	}
-}
-
-// fixtureChunkRealistic builds a realistic mixed workload: nginx access logs,
-// JSON application events, CSV metrics, source-like text, and a small share
-// of incompressible binary (embedded images/protobuf blobs).
-func fixtureChunkRealistic(seed int64, n int) []byte {
-	rng := rand.New(rand.NewSource(seed))
-	out := make([]byte, 0, n+1024)
-	methods := [...]string{"GET", "GET", "GET", "POST", "PUT", "DELETE", "HEAD"}
-	paths := [...]string{
-		"/api/v1/items/%d", "/api/v1/users/%d/profile", "/static/js/app.%d.js",
-		"/api/v2/search?q=%d&page=2", "/healthz", "/images/thumb-%d.webp",
-	}
-	levels := [...]string{"INFO", "INFO", "INFO", "DEBUG", "WARN", "ERROR"}
-	services := [...]string{"checkout", "auth", "catalog", "search", "payments", "inventory"}
-	users := [...]string{"alice", "bob", "carol", "dave", "erin", "frank", "grace"}
-	codes := [...]int{200, 200, 200, 200, 201, 204, 301, 304, 400, 404, 500}
-	for len(out) < n {
-		switch v := rng.Intn(100); {
-		case v < 45: // nginx combined access log
-			code := codes[rng.Intn(len(codes))]
-			out = fmt.Appendf(out,
-				"10.%d.%d.%d - - [16/Dec/2026:%02d:%02d:%02d +0000] \"%s %s HTTP/1.1\" %d %d \"https://example.com/%s\" \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36\"\n",
-				rng.Intn(255), rng.Intn(255), rng.Intn(255), rng.Intn(24), rng.Intn(60), rng.Intn(60),
-				methods[rng.Intn(len(methods))], fmt.Sprintf(paths[rng.Intn(len(paths))], rng.Intn(100000)),
-				code, 200+rng.Intn(50000), services[rng.Intn(len(services))])
-		case v < 65: // JSON application event
-			out = fmt.Appendf(out,
-				"{\"ts\":\"2026-12-16T%02d:%02d:%02d.%03dZ\",\"level\":\"%s\",\"service\":\"%s\",\"trace_id\":\"%016x\",\"user\":\"%s\",\"event\":\"order.updated\",\"msg\":\"processed request id=%d status=ok latency_ms=%d\",\"attrs\":{\"region\":\"us-east-1\",\"shard\":%d}}\n",
-				rng.Intn(24), rng.Intn(60), rng.Intn(60), rng.Intn(1000),
-				levels[rng.Intn(len(levels))], services[rng.Intn(len(services))],
-				rng.Uint64(), users[rng.Intn(len(users))], rng.Intn(1<<20), rng.Intn(2000), rng.Intn(64))
-		case v < 80: // CSV metrics
-			for row := 0; row < 1+rng.Intn(12); row++ {
-				out = fmt.Appendf(out,
-					"2026-12-16T%02d:%02d:%02dZ,host-%02d,%s,node_cpu_seconds_total,%d,%.3f\n",
-					rng.Intn(24), rng.Intn(60), rng.Intn(60), rng.Intn(32),
-					services[rng.Intn(len(services))], rng.Intn(16), float64(rng.Intn(100000))/1000)
-			}
-		case v < 95: // source-like text
-			for line := 0; line < 1+rng.Intn(20); line++ {
-				out = fmt.Appendf(out,
-					"\tif err := h.%s(ctx, req.WithContext(ctx), &resp); err != nil { return fmt.Errorf(\"handle %s: %%w\", err) } // %d\n",
-					services[rng.Intn(len(services))], methods[rng.Intn(len(methods))], rng.Intn(1000))
-			}
-		default: // incompressible binary blob
-			blob := 256 + rng.Intn(2048)
-			for i := 0; i < blob && len(out) < n; i++ {
-				out = append(out, byte(rng.Intn(256)))
-			}
-		}
-	}
-	return out[:n]
+	return benchdata.Chunk(corpus, seed, n)
 }
 
 // TestWriteBenchFixture writes a benchmark fixture compressed with
@@ -116,61 +41,9 @@ func fixtureChunkRealistic(seed int64, n int) []byte {
 //	BENCH_SIZE_MB    uncompressed size in MiB (default 8)
 //	BENCH_BLOCK_KIB  flush a deflate block every K KiB (0 = default single block)
 //	BENCH_CORPUS     mixed | text | random | realistic (default mixed)
-func TestWriteBenchFixture(t *testing.T) {
-	out := os.Getenv("BENCH_FIXTURE_OUT")
-	if out == "" {
-		t.Skip("BENCH_FIXTURE_OUT not set")
-	}
-	sizeBytes := envInt("BENCH_SIZE_MB", 8) << 20
-	blockBytes := envInt("BENCH_BLOCK_KIB", 0) << 10
-	corpus := os.Getenv("BENCH_CORPUS")
-	if corpus == "" {
-		corpus = "mixed"
-	}
-	f, err := os.Create(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, err := stdgzip.NewWriterLevel(f, stdgzip.DefaultCompression)
-	if err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	piece := 1 << 20
-	if blockBytes > 0 {
-		piece = blockBytes
-	}
-	written := 0
-	for i := 0; written < sizeBytes; i++ {
-		n := piece
-		if remaining := sizeBytes - written; n > remaining {
-			n = remaining
-		}
-		if _, err := w.Write(fixtureChunk(corpus, int64(i+1), n)); err != nil {
-			w.Close()
-			f.Close()
-			t.Fatal(err)
-		}
-		written += n
-		if blockBytes > 0 {
-			if err := w.Flush(); err != nil {
-				w.Close()
-				f.Close()
-				t.Fatal(err)
-			}
-		}
-	}
-	if err := w.Close(); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // BenchmarkFixtureFileDecode decodes $BENCH_FIXTURE_IN with the same fixture
-// used by scripts/bench-rapidgzip.sh, sweeping worker counts.
+// format, sweeping worker counts.
 func BenchmarkFixtureFileDecode(b *testing.B) {
 	path := os.Getenv("BENCH_FIXTURE_IN")
 	if path == "" {
@@ -417,7 +290,7 @@ func BenchmarkFindCandidate(b *testing.B) {
 // TestBenchChunkSweep measures throughput across fixed ChunkSize values and
 // the auto-tuned default, writing a markdown section to
 // $BENCH_CHUNKSWEEP_OUT. It reads the compressed fixture from
-// $BENCH_FIXTURE_IN (generated by scripts/bench-chunksize.sh).
+// $BENCH_FIXTURE_IN. `cd benchmarks && go run . chunksize` runs it.
 func TestBenchChunkSweep(t *testing.T) {
 	outPath := os.Getenv("BENCH_CHUNKSWEEP_OUT")
 	if outPath == "" {
@@ -481,7 +354,6 @@ func TestBenchChunkSweep(t *testing.T) {
 	}
 
 	var sb strings.Builder
-	sb.WriteString("<!-- CHUNKSIZE:START (generated by scripts/bench-chunksize.sh; do not edit by hand) -->\n")
 	fmt.Fprintf(&sb, "- Fixture: %s\n", fixtureDescriptor)
 	fmt.Fprintf(&sb, "- Go: `%s`; platform: `%s/%s`\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&sb, "- In-memory reader, %d warm repeats, best MB/s\n\n", reps)
@@ -533,7 +405,6 @@ func TestBenchChunkSweep(t *testing.T) {
 	sb.WriteString("count on the realistic fixture; the resolved targets are: ")
 	sb.WriteString(strings.Join(autoTargets, ", "))
 	sb.WriteString(".\n")
-	sb.WriteString("<!-- CHUNKSIZE:END -->\n")
 
 	if err := os.WriteFile(outPath, []byte(sb.String()), 0o644); err != nil {
 		t.Fatal(err)

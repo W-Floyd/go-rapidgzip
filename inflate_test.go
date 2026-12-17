@@ -4,32 +4,12 @@ import (
 	"bytes"
 	stdgzip "compress/gzip"
 	"io"
-	"math/rand"
 	"testing"
+
+	"github.com/W-Floyd/go-rapidgzip/internal/benchdata"
 )
 
-// makePayload builds deterministic mixed compressible/incompressible data.
-func makePayload(seed int64, n int) []byte {
-	rng := rand.New(rand.NewSource(seed))
-	out := make([]byte, 0, n)
-	words := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
-	for len(out) < n {
-		switch rng.Intn(4) {
-		case 0:
-			out = append(out, byte(rng.Intn(256)))
-		case 1, 2:
-			out = append(out, words[rng.Intn(len(words))]...)
-			out = append(out, ' ')
-		case 3:
-			// Repeated run to exercise overlapping copies.
-			c := byte('a' + rng.Intn(26))
-			for i := 0; i < 1+rng.Intn(300); i++ {
-				out = append(out, c)
-			}
-		}
-	}
-	return out[:n]
-}
+func makePayload(seed int64, n int) []byte { return benchdata.Mixed(seed, n) }
 
 func gzipPayload(data []byte) []byte {
 	var b bytes.Buffer

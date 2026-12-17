@@ -1,4 +1,4 @@
-module github.com/W-Floyd/go-rapidgzip/benchmarks/decoders
+module github.com/W-Floyd/go-rapidgzip/benchmarks
 
 go 1.27
 
@@ -8,4 +8,4 @@ require (
 	github.com/klauspost/pgzip v1.3.1
 )
 
-replace github.com/W-Floyd/go-rapidgzip => ../..
+replace github.com/W-Floyd/go-rapidgzip => ..
