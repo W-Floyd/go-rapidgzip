@@ -210,7 +210,10 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	start := t.startBit
 	if !t.exact {
 		var ok bool
-		start, ok = findCandidate(d.ra, d.size, t.searchBit, t.searchLimit-t.searchBit)
+		if cap(sc.findBuf) < 4160 {
+			sc.findBuf = make([]byte, 0, 4160)
+		}
+		start, ok = findCandidateBuf(d.ra, d.size, t.searchBit, t.searchLimit-t.searchBit, sc.findBuf)
 		if !ok || start >= t.searchLimit || t.cancelled.Load() {
 			return
 		}

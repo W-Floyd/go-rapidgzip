@@ -79,8 +79,9 @@ func (ch *chunk) finalizeOutput() {
 
 // decodeScratch holds per-worker buffers reused across speculative chunks.
 type decodeScratch struct {
-	bitBuf []byte
-	marks  []blockMark
+	bitBuf  []byte
+	marks   []blockMark
+	findBuf []byte
 }
 
 // boundedReaderAt restricts reads to offsets below end.

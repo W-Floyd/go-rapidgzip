@@ -317,6 +317,11 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 // block header, reading compressed windows from ra. It returns the absolute
 // bit offset. maxBits bounds the scan distance.
 func findCandidate(ra io.ReaderAt, size, absBit, maxBits int64) (int64, bool) {
+	return findCandidateBuf(ra, size, absBit, maxBits, nil)
+}
+
+// findCandidateBuf is findCandidate reusing scratch for the read window.
+func findCandidateBuf(ra io.ReaderAt, size, absBit, maxBits int64, scratch []byte) (int64, bool) {
 	end := size * 8
 	if size < 0 {
 		end = absBit + maxBits
@@ -339,7 +344,12 @@ func findCandidate(ra io.ReaderAt, size, absBit, maxBits int64) (int64, bool) {
 		if nRead <= 0 {
 			return 0, false
 		}
-		buf := make([]byte, nRead)
+		var buf []byte
+		if cap(scratch) >= nRead {
+			buf = scratch[:nRead]
+		} else {
+			buf = make([]byte, nRead)
+		}
 		n, err := ra.ReadAt(buf, byteStart)
 		if n > 0 {
 			buf = buf[:n]
