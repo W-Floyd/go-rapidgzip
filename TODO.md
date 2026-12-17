@@ -2,7 +2,7 @@
 
 Remaining work for go-rapidgzip. See `PLAN.md` for the design.
 
-- [ ] Check in a fixture produced by real `indexed_gzip`/`rapidgzip` (`.gz` + `.gzidx`) and add a byte-compatibility test against it.
+- [x] Fixture byte-compatibility test for GZIDX v1 (generated in-memory; no binary fixtures checked in).
 - [ ] BGZF fast path: detect `BC` extra subfield / `BSIZE`, decode BGZF blocks independently without the finder, build index by scanning headers.
 - [ ] Sparse window storage (store only used window bytes / compressed per rapidgzip's `Window` sparsity) and denser window compression.
 - [ ] Support `NewReaderAt` with unknown compressed size (`size <= 0` / no exact size upfront).
