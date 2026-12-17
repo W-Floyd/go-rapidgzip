@@ -270,6 +270,27 @@ func checkDynamicHeader(b *bitSlice) bool {
 	return true
 }
 
+// hdrClass classifies the first 13 bits at a candidate position: non-final
+// stored, non-final dynamic with HLIT and HDIST in range, or neither.
+var hdrClass [1 << 13]uint8
+
+const (
+	hdrNone = iota
+	hdrStored
+	hdrDynamic
+)
+
+func init() {
+	for i := range hdrClass {
+		switch {
+		case i&7 == 0:
+			hdrClass[i] = hdrStored
+		case i&7 == 4 && (i>>3)&31 <= 29 && (i>>8)&31 <= 29:
+			hdrClass[i] = hdrDynamic
+		}
+	}
+}
+
 // precodeKraft maps four 3-bit precode lengths to their Kraft sum scaled
 // by 2^7 (low 16 bits) and the count of nonzero lengths (high 16 bits).
 var precodeKraft [1 << 12]uint32
@@ -336,10 +357,21 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 			// headers that cannot pass checkDeflateHeader (BFINAL=1 or
 			// BTYPE 1/3) with a shift mask before touching bitSlice.
 			v := binary.LittleEndian.Uint64(data[byteIdx:])
+			// A stored header at bit offset 0..5 of this byte has LEN at
+			// byteIdx+1, at offset 6..7 at byteIdx+2.
+			st0 := binary.LittleEndian.Uint16(data[byteIdx+1:]) == ^binary.LittleEndian.Uint16(data[byteIdx+3:])
+			st1 := binary.LittleEndian.Uint16(data[byteIdx+2:]) == ^binary.LittleEndian.Uint16(data[byteIdx+4:])
 			bitOff := uint(pos & 7)
 			for ; bitOff < 8 && pos < relLimit; bitOff++ {
-				if (v>>bitOff)&3 == 0 && !headerRejected(data, pos) && checkDeflateHeader(data, pos) {
-					return pos, true
+				switch hdrClass[(v>>bitOff)&(1<<13-1)] {
+				case hdrStored:
+					if (bitOff < 6 && st0 || bitOff >= 6 && st1) && checkDeflateHeader(data, pos) {
+						return pos, true
+					}
+				case hdrDynamic:
+					if !headerRejected(data, pos) && checkDeflateHeader(data, pos) {
+						return pos, true
+					}
 				}
 				pos++
 			}
