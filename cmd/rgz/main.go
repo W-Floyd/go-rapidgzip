@@ -50,8 +50,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `usage: rgz <command> [flags] <file.gz> [index.gzidx]
 
 commands:
-  decode [-p workers] [-o out] [-no-crc] [-multistream=false] [-chunk N] <file.gz>
-  cat    [-p workers] [-no-crc] <file.gz>
+  decode [-p workers] [-o out] [-no-crc] [-unsafe] [-multistream=false] [-chunk N] <file.gz>
+  cat    [-p workers] [-no-crc] [-unsafe] <file.gz>
   index  [-spacing N] [-o out] <file.gz>
   read   [-i index] [-offset N] [-size N] <file.gz>
   info   <file.gz> [index.gzidx]
@@ -59,11 +59,12 @@ commands:
 `)
 }
 
-func commonDecodeFlags(fs *flag.FlagSet) (workers, chunk *int, noCRC, noMultistream *bool) {
+func commonDecodeFlags(fs *flag.FlagSet) (workers, chunk *int, noCRC, noMultistream, unsafe *bool) {
 	workers = fs.Int("p", runtime.GOMAXPROCS(0), "number of workers (1 = sequential)")
 	chunk = fs.Int("chunk", 0, "target chunk size in bytes (0 = auto)")
 	noCRC = fs.Bool("no-crc", false, "disable CRC verification")
 	noMultistream = fs.Bool("no-multistream", false, "decode only the first gzip member")
+	unsafe = fs.Bool("unsafe", false, "skip bounds checks in the inner decode loops (see WithUnsafeDecode)")
 	return
 }
 
@@ -73,7 +74,7 @@ func runDecode(args []string) error {
 
 func decodeTo(args []string, defOut io.Writer, _ string) error {
 	fs := flag.NewFlagSet("decode", flag.ContinueOnError)
-	workers, chunk, noCRC, noMS := commonDecodeFlags(fs)
+	workers, chunk, noCRC, noMS, unsafe := commonDecodeFlags(fs)
 	outPath := fs.String("o", "-", "output file (or - for stdout)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -91,6 +92,7 @@ func decodeTo(args []string, defOut io.Writer, _ string) error {
 		gzip.WithChunkSize(*chunk),
 		gzip.WithVerifyCRC(!*noCRC),
 		gzip.WithMultistream(!*noMS),
+		gzip.WithUnsafeDecode(*unsafe),
 	}
 	r, err := gzip.NewReaderWithOptions(f, opts...)
 	if err != nil {
@@ -251,6 +253,7 @@ func runBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	workers := fs.Int("p", runtime.GOMAXPROCS(0), "worker count")
 	chunk := fs.Int("chunk", 0, "target chunk size (0 = auto)")
+	unsafe := fs.Bool("unsafe", false, "skip bounds checks in the inner decode loops (see WithUnsafeDecode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -264,7 +267,7 @@ func runBench(args []string) error {
 	}
 	defer f.Close()
 	start := time.Now()
-	r, err := gzip.NewReaderWithOptions(f, gzip.WithWorkers(*workers), gzip.WithChunkSize(*chunk))
+	r, err := gzip.NewReaderWithOptions(f, gzip.WithWorkers(*workers), gzip.WithChunkSize(*chunk), gzip.WithUnsafeDecode(*unsafe))
 	if err != nil {
 		return err
 	}
