@@ -1108,27 +1108,27 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		if int32(e) < 0 {
 			// Up to five root-table literals (<= 11 bits each) fit the
 			// refill: nb >= 56 here.
-			store8(hist, wrPos, byte(e >> huffmanValueShift))
+			store8(hist, wrPos, byte(e>>huffmanValueShift))
 			n := uint(e & huffmanCountMask)
 			b >>= n
 			nb -= n
 			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-				store8(hist, wrPos+1, byte(e >> huffmanValueShift))
+				store8(hist, wrPos+1, byte(e>>huffmanValueShift))
 				n = uint(e & huffmanCountMask)
 				b >>= n
 				nb -= n
 				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-					store8(hist, wrPos+2, byte(e >> huffmanValueShift))
+					store8(hist, wrPos+2, byte(e>>huffmanValueShift))
 					n = uint(e & huffmanCountMask)
 					b >>= n
 					nb -= n
 					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-						store8(hist, wrPos+3, byte(e >> huffmanValueShift))
+						store8(hist, wrPos+3, byte(e>>huffmanValueShift))
 						n = uint(e & huffmanCountMask)
 						b >>= n
 						nb -= n
 						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-							store8(hist, wrPos+4, byte(e >> huffmanValueShift))
+							store8(hist, wrPos+4, byte(e>>huffmanValueShift))
 							n = uint(e & huffmanCountMask)
 							b >>= n
 							nb -= n
