@@ -36,6 +36,40 @@ _, err = io.Copy(os.Stdout, r)
 | `WithMultistream(v)` | `true` | Decode concatenated gzip members. |
 | `WithKeepIndex(v)` | `false` | Record confirmed checkpoints; export via `Reader.Index()`. |
 | `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
+| `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary (parallel and sequential paths). |
+
+## Raw DEFLATE streams
+
+`NewRawReader` / `NewRawReaderAt` decode a bare RFC 1951 DEFLATE stream
+(no gzip header or trailer). CRC verification and multistream are disabled,
+and trailing bytes after the final block are ignored; all other options
+(workers, chunk size, index, live checkpoints) apply.
+
+```go
+// Streaming raw deflate (non-seekable source).
+r, err := gzip.NewRawReader(flateStream, gzip.WithWorkers(4))
+if err != nil { return err }
+defer r.Close()
+_, err = io.Copy(os.Stdout, r)
+
+// Random-access raw deflate with an index.
+r, err = gzip.NewRawReaderAt(ra, size, gzip.WithIndex(ix))
+```
+
+## Live checkpoints
+
+`WithLiveCheckpoints` reports block boundaries as chunks are resolved, which
+lets a long-running consumer persist resumable checkpoints without building
+a separate index pass. Each `Checkpoint` carries the compressed bit offset,
+the uncompressed offset, and (when non-zero) a copy of the 32 KiB window
+preceding that offset.
+
+```go
+r, err := gzip.NewReaderWithOptions(f, gzip.WithLiveCheckpoints(func(c gzip.Checkpoint) {
+    // c.CompressedBit, c.Uncompressed, c.Window are safe to retain/append.
+    save(c)
+}))
+```
 
 ## Random access
 
