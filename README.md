@@ -113,14 +113,13 @@ go run ./cmd/rgz decode -p 4 -o out.bin file.gz
 
 ## Benchmarks
 
-Run `go test -bench . -benchmem` on an Apple M4 Max with an 8 MiB mixed
-payload:
+Run `./scripts/update-benchmarks.sh` to run the benchmark suite (including
+`compress/gzip` and `compress/flate` baselines) and refresh the generated
+results in [BENCHMARKS.md](BENCHMARKS.md). Set `BENCHTIME` / `COUNT` to adjust
+`-benchtime` / `-count`.
 
-| benchmark | throughput | allocs |
-| --- | --- | --- |
-| sequential decode | ~434 MB/s | ~1.4k / op |
-| parallel decode (default `GOMAXPROCS`) | ~284 MB/s* | ~1.6k / op |
-| indexed `ReadAt` (64 KiB reads) | ~1.2 GB/s | 1 alloc / op |
+See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers on an
+8 MiB mixed payload.
 
 \* Go's default compressor emits very large single deflate blocks for this
 synthetic payload, limiting splittable parallelism; inputs with more frequent

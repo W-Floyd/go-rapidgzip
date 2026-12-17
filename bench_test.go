@@ -2,6 +2,7 @@ package gzip
 
 import (
 	"bytes"
+	"compress/flate"
 	stdgzip "compress/gzip"
 	"io"
 	"os"
@@ -22,6 +23,52 @@ func benchGzip(b *testing.B, data []byte) []byte {
 		b.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+// BenchmarkStdlibGzipDecode is the compress/gzip baseline for the same
+// payload and compression level as BenchmarkSequentialDecode.
+func BenchmarkStdlibGzipDecode(b *testing.B) {
+	payload := makePayload(1, 8<<20)
+	comp := benchGzip(b, payload)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		z, err := stdgzip.NewReader(bytes.NewReader(comp))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, z); err != nil {
+			b.Fatal(err)
+		}
+		z.Close()
+	}
+}
+
+// BenchmarkStdlibFlateDecode is the compress/flate (raw deflate) baseline
+// for the same payload and compression level.
+func BenchmarkStdlibFlateDecode(b *testing.B) {
+	payload := makePayload(1, 8<<20)
+	var buf bytes.Buffer
+	w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		b.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	comp := buf.Bytes()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		z := flate.NewReader(bytes.NewReader(comp))
+		if _, err := io.Copy(io.Discard, z); err != nil {
+			b.Fatal(err)
+		}
+		z.Close()
+	}
 }
 
 func BenchmarkSequentialDecode(b *testing.B) {
