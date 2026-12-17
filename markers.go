@@ -3,79 +3,7 @@ package gzip
 import (
 	"fmt"
 	"slices"
-	"sync"
 )
-
-// A window index win addresses byte win of the left-aligned 32 KiB window
-// preceding a chunk: relative to chunk output position n, a source at
-// chunk-relative position p = n-dist maps to win = maxMatchOffset + p.
-// freeList is a bounded LIFO free list of slices. Unlike sync.Pool it
-// survives GC cycles, which matters because chunk buffers are megabytes and
-// re-allocating them every GC would dominate allocation cost. It is bounded by
-// entry count, by total retained elements and by the capacity of one entry.
-type freeList[T any] struct {
-	mu         sync.Mutex
-	list       [][]T
-	elems      int
-	maxEntries int
-	maxElems   int
-	maxCap     int
-}
-
-// get returns a zero-length slice with capacity at least n, reusing a pooled
-// one when available. The caller owns it until it is returned with put.
-func (f *freeList[T]) get(n int) []T {
-	if n <= 0 {
-		return nil
-	}
-	f.mu.Lock()
-	for i := len(f.list) - 1; i >= 0; i-- {
-		if b := f.list[i]; cap(b) >= n {
-			last := len(f.list) - 1
-			f.list[i] = f.list[last]
-			f.list[last] = nil
-			f.list = f.list[:last]
-			f.elems -= cap(b)
-			f.mu.Unlock()
-			return b[:0]
-		}
-	}
-	f.mu.Unlock()
-	return make([]T, 0, n)
-}
-
-func (f *freeList[T]) put(b []T) {
-	if cap(b) == 0 || cap(b) > f.maxCap {
-		return
-	}
-	f.mu.Lock()
-	if len(f.list) < f.maxEntries && f.elems+cap(b) <= f.maxElems {
-		f.list = append(f.list, b[:0])
-		f.elems += cap(b)
-	}
-	f.mu.Unlock()
-}
-
-// The pools are process-global; limits are sized for a full pipeline working
-// set (up to ~16 workers x 4 MiB output x lookahead) so steady-state decoding
-// reuses buffers instead of re-allocating them on every GC cycle. A chunk
-// holds up to one span per few output bytes.
-const (
-	maxOutFreeEntries = 128
-	maxOutFreeBytes   = 512 << 20
-	maxPooledOutCap   = 64 << 20
-	maxSpanFreeBytes  = 256 << 20
-	maxPooledSpanCap  = 16 << 20 // spans
-	minSpanCap        = 4096
-)
-
-var (
-	outFree  = freeList[byte]{maxEntries: maxOutFreeEntries, maxElems: maxOutFreeBytes, maxCap: maxPooledOutCap}
-	spanFree = freeList[markerSpan]{maxEntries: 128, maxElems: maxSpanFreeBytes / 12, maxCap: maxPooledSpanCap}
-)
-
-func getOutBuf(n int) []byte { return outFree.get(n) }
-func putOutBuf(b []byte)     { outFree.put(b) }
 
 // markerSpan describes a patch to apply to chunk output before it is
 // returned to the caller. src is the chunk-relative source position: window
@@ -92,6 +20,9 @@ type markerSpan struct {
 // headroom for the overshoot of one stored block before maxOut is checked.
 const maxChunkOut = 1<<31 - 1<<17
 
+// A window index win addresses byte win of the left-aligned 32 KiB window
+// preceding a chunk: relative to chunk output position n, a source at
+// chunk-relative position p = n-dist maps to win = maxMatchOffset + p.
 func (s markerSpan) win() int { return int(s.src) + maxMatchOffset }
 
 type spanList struct {

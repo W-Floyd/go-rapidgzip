@@ -3,7 +3,9 @@ package gzip
 import (
 	"bytes"
 	"compress/flate"
+	stdgzip "compress/gzip"
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -45,31 +47,25 @@ func TestOutHintFor(t *testing.T) {
 }
 
 func TestOutBufPoolRetainsPipelineWorkingSet(t *testing.T) {
-	// Drain any existing pooled buffers to start from a clean slate.
-	outFree.mu.Lock()
-	outFree.list = nil
-	outFree.elems = 0
-	outFree.mu.Unlock()
-	t.Cleanup(func() {
-		outFree.mu.Lock()
-		outFree.list = nil
-		outFree.elems = 0
-		outFree.mu.Unlock()
-	})
+	ReleaseBuffers()
+	t.Cleanup(ReleaseBuffers)
 
 	const size = 4 << 20
 	const count = 50
 	ptrs := make([]*byte, count)
-	for i := 0; i < count; i++ {
-		b := make([]byte, 0, size)
-		ptrs[i] = &b[:1][0]
+	bufs := make([][]byte, count)
+	for i := range bufs {
+		bufs[i] = getOutBuf(size)
+		ptrs[i] = &bufs[i][:1][0]
+	}
+	for _, b := range bufs {
 		putOutBuf(b)
 	}
 	outFree.mu.Lock()
 	retained := len(outFree.list)
 	outFree.mu.Unlock()
 	if retained != count {
-		t.Fatalf("pool retained %d/%d buffers within %d MiB budget", retained, count, maxOutFreeBytes>>20)
+		t.Fatalf("pool retained %d/%d buffers that were all in use at once", retained, count)
 	}
 	seen := make(map[*byte]bool, count)
 	for i := 0; i < count; i++ {
@@ -124,5 +120,101 @@ func TestMaxOutGuardOvershootBounded(t *testing.T) {
 	}
 	if len(ch.out) > maxOut+256 {
 		t.Fatalf("huffman: overshoot %d bytes exceeds 256-literal poll bound", len(ch.out)-maxOut)
+	}
+}
+
+func TestBufferPoolLimit(t *testing.T) {
+	payload := makePayload(44, 8<<20)
+	half := len(payload) / 2
+	members := append(gz(t, payload[:half], stdgzip.DefaultCompression), gz(t, payload[half:], stdgzip.DefaultCompression)...)
+	inputs := map[string][]byte{
+		"gzip":    gz(t, payload, stdgzip.DefaultCompression),
+		"members": members,
+		"bgzf":    makeBGZF(t, payload),
+	}
+	// decode runs every pooled path to completion: plain, multi-member and
+	// BGZF reads, and BGZF index building (which validates each block). Plain
+	// and truncated reads are not closed: draining to EOF or an error must
+	// already return the buffers.
+	decode := func() {
+		t.Helper()
+		for name, comp := range inputs {
+			r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithChunkSize(256<<10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(r)
+			if name != "gzip" {
+				r.Close()
+			}
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("decode %s: err=%v equal=%v", name, err, bytes.Equal(got, payload))
+			}
+		}
+		cut := inputs["gzip"][:len(inputs["gzip"])/2]
+		r, err := NewReaderWithOptions(bytes.NewReader(cut), WithWorkers(4), WithChunkSize(256<<10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, r); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated: err=%v", err)
+		}
+		bgzf := inputs["bgzf"]
+		if _, err := BuildIndex(bytes.NewReader(bgzf), int64(len(bgzf)), WithWorkers(4)); err != nil {
+			t.Fatalf("BuildIndex bgzf: %v", err)
+		}
+	}
+	// Other tests may hold pool buffers directly; only this test's must
+	// come back.
+	baseOut, baseSpans := outFree.out, spanFree.out
+	// check asserts the pool invariants with no Reader open: every buffer
+	// this test's decoding handed out came back, retained bytes match the shared budget, stay
+	// within limit (-1: none) and never exceed each list's peak.
+	check := func(when, name string, limit int64, empty bool) {
+		t.Helper()
+		outFree.mu.Lock()
+		spanFree.mu.Lock()
+		defer outFree.mu.Unlock()
+		defer spanFree.mu.Unlock()
+		n := int64(outFree.elems) + int64(spanFree.elems)*elemSize[markerSpan]()
+		if n != budget.retained.Load() {
+			t.Errorf("%s %s: %d bytes pooled, budget says %d", name, when, n, budget.retained.Load())
+		}
+		if (limit >= 0 && n > limit) || (empty && n != 0) {
+			t.Errorf("%s %s: %d bytes pooled, limit %d, want empty %v", name, when, n, limit, empty)
+		}
+		if outFree.out != baseOut || spanFree.out != baseSpans {
+			t.Errorf("%s %s: buffers not returned (out %d bytes, %d spans)", name, when, outFree.out-baseOut, spanFree.out-baseSpans)
+		}
+		if outFree.elems > outFree.peak || spanFree.elems > spanFree.peak {
+			t.Errorf("%s %s: retained above peak (out %d/%d, spans %d/%d)", name, when,
+				outFree.elems, outFree.peak, spanFree.elems, spanFree.peak)
+		}
+	}
+	t.Cleanup(func() { SetBufferPoolLimit(-1) })
+	for _, tc := range []struct {
+		name  string
+		limit int64 // cap in force after act; -1 for none
+		empty bool  // act leaves the pools empty
+		act   func()
+	}{
+		{"release", -1, true, ReleaseBuffers},
+		{"limit-1MiB", 1 << 20, false, func() { SetBufferPoolLimit(1 << 20) }},
+		{"limit-0", 0, true, func() { SetBufferPoolLimit(0) }},
+		{"no-limit", -1, false, func() { SetBufferPoolLimit(-1) }},
+	} {
+		SetBufferPoolLimit(-1)
+		decode()
+		check("before act", tc.name, -1, false)
+		if budget.retained.Load() <= 1<<20 {
+			t.Fatalf("%s: decoding pooled only %d bytes", tc.name, budget.retained.Load())
+		}
+		tc.act()
+		check("after act", tc.name, tc.limit, tc.empty)
+		if tc.empty && tc.limit < 0 && (outFree.peak != baseOut || spanFree.peak != baseSpans) {
+			t.Errorf("%s: peak not reset (out %d, spans %d)", tc.name, outFree.peak, spanFree.peak)
+		}
+		decode()
+		check("after decode", tc.name, tc.limit, tc.limit == 0)
 	}
 }

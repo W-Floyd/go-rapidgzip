@@ -121,7 +121,7 @@ func verifyBGZFBlock(ra io.ReaderAt, defOff, end int64) (int64, error) {
 		return 0, fmt.Errorf("%w: BGZF block too short", ErrCorrupt)
 	}
 	ch := decodeSegment(ra, end-8, defOff*8, 0, 0, marksNone)
-	defer releaseChunk(ch)
+	defer discardChunk(ch)
 	if ch.err != nil {
 		return 0, fmt.Errorf("%w: BGZF block: %v", ErrCorrupt, ch.err)
 	}

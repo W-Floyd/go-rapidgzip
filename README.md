@@ -139,6 +139,11 @@ _ = ix.Validate(compSize, uncSize)
   `MaxChunkRatio*ChunkSize` using the resolved target (a 4 MiB cap when auto)
   with a 64 MiB floor per chunk; `Read` streams output so sequential decoding
   is not pre-limited.
+- **Buffer pools:** parallel decoding keeps output and back-reference buffers
+  in process-wide pools so later Readers reuse them. The pools never hold
+  more than was in use at once at the busiest point so far.
+  `SetBufferPoolLimit` caps them in bytes at any time (0 disables pooling);
+  `ReleaseBuffers` empties them and restarts the peak.
 
 ## CLI
 

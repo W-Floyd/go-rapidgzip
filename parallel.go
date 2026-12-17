@@ -25,8 +25,17 @@ type parTask struct {
 	targetOut   int   // stop at first block boundary with at least this many bytes
 	hintTarget  int   // resolved chunk target for output buffer sizing
 	cancelled   atomic.Bool
+	state       atomic.Int32 // taskRunning, taskDone or taskDropped: who owns ch
 	ch          *chunk
 }
+
+// A finished chunk is returned to the pools by exactly one side: the worker
+// when the task was dropped before it finished, dropTask otherwise.
+const (
+	taskRunning int32 = iota
+	taskDone
+	taskDropped
+)
 
 // parDecoder orchestrates speculative parallel deflate decoding for a gzip
 // stream accessed via io.ReaderAt. Workers decode chunks independently using
@@ -277,13 +286,13 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 		sc.outHint = d.maxOut
 	}
 	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.markMode, sc)
-	if t.cancelled.Load() {
-		// The consumer stops looking at a task once it cancels it.
+	if !t.cancelled.Load() {
+		t.ch.finalizeOutput()
+	}
+	if !t.state.CompareAndSwap(taskRunning, taskDone) {
 		discardChunk(t.ch)
 		t.ch = nil
-		return
 	}
-	t.ch.finalizeOutput()
 }
 
 // outHintFor returns the initial output-buffer capacity hint for a task.
@@ -304,6 +313,9 @@ func (d *parDecoder) stop() {
 	d.closed = true
 	d.cancel()
 	d.wg.Wait()
+	for _, t := range d.pendingTasks {
+		dropTask(t)
+	}
 	putOutBuf(d.prevOut)
 	d.prevOut = nil
 }
@@ -504,7 +516,9 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, targetOut, d.maxOut, d.markMode, &d.serialScratch)
 		}
 		if ch.err != nil {
-			return nil, ch.err
+			err := ch.err
+			discardChunk(ch)
+			return nil, err
 		}
 	}
 	return ch, nil
@@ -520,14 +534,15 @@ func (d *parDecoder) cancelSkipped() {
 }
 
 // dropTask cancels t and recycles its chunk if it already finished; a
-// running task sees the cancellation and recycles its own chunk.
+// running task recycles its own chunk when it finishes.
 func dropTask(t *parTask) {
 	t.cancelled.Store(true)
-	select {
-	case <-t.done:
+	if t.state.CompareAndSwap(taskRunning, taskDropped) {
+		return
+	}
+	if t.state.CompareAndSwap(taskDone, taskDropped) {
 		discardChunk(t.ch)
 		t.ch = nil
-	default:
 	}
 }
 
@@ -694,7 +709,7 @@ func (d *parDecoder) finishMember() error {
 		return d.finish(end)
 	}
 	for _, t := range d.pendingTasks {
-		t.cancelled.Store(true)
+		dropTask(t)
 	}
 	d.pendingTasks = make(map[int]*parTask)
 	d.gen++
@@ -726,7 +741,7 @@ func (d *parDecoder) finishBGZFBlock() error {
 	}
 	d.curGrid++
 	for _, t := range d.pendingTasks {
-		t.cancelled.Store(true)
+		dropTask(t)
 	}
 	d.pendingTasks = make(map[int]*parTask)
 	if !d.ms || d.curGrid >= len(d.blocks) {
@@ -742,8 +757,18 @@ func (d *parDecoder) finishBGZFBlock() error {
 }
 
 // next returns the next chunk of resolved uncompressed bytes, or io.EOF at
-// the end of the (multi-member) stream.
+// the end of the (multi-member) stream. On EOF or an error it stops the
+// workers and returns their buffers to the pools, so a Reader drained but
+// never closed holds nothing.
 func (d *parDecoder) next() ([]byte, error) {
+	b, err := d.nextChunk()
+	if err != nil {
+		d.stop()
+	}
+	return b, err
+}
+
+func (d *parDecoder) nextChunk() ([]byte, error) {
 	for {
 		if d.fatal != nil {
 			return nil, d.fatal
