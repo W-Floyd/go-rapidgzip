@@ -3,6 +3,7 @@ package gzip
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 )
 
@@ -175,12 +176,14 @@ func appendRange(rs []outRange, r outRange) []outRange {
 }
 
 // overlapsTaint reports whether [start, end) intersects any taint range.
+// The ranges are sorted and non-overlapping, so binary search is safe and
+// keeps the check O(log n) when a chunk accumulates many taint ranges.
 func (b *byteWriter) overlapsTaint(start, end int) bool {
 	if start >= end || len(b.taint) == 0 {
 		return false
 	}
-	i := slices.IndexFunc(b.taint, func(r outRange) bool { return r.end > start })
-	return i >= 0 && b.taint[i].start < end
+	i := sort.Search(len(b.taint), func(i int) bool { return b.taint[i].end > start })
+	return i < len(b.taint) && b.taint[i].start < end
 }
 
 // copyMatch appends length bytes copied from dist bytes back in the output.
