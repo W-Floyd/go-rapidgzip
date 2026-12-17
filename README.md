@@ -38,7 +38,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithKeepIndex(v)` | `false` | Record confirmed checkpoints; export via `Reader.Index()`. |
 | `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
 | `WithSparseWindows(v)` | `false` | Store index windows compressed/sparse instead of dense (not readable by `indexed_gzip`). |
-| `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. With `WithWorkers(1)` the source must implement `io.ReaderAt`. |
+| `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. |
 | `WithLiveCheckpointWindows(v)` | `true` | Fill `Checkpoint.Window`; turn off to skip the up-to-32 KiB copy per checkpoint. |
 
 ## Raw DEFLATE streams
@@ -61,9 +61,11 @@ r, err = gzip.NewRawReaderAt(ra, size, gzip.WithIndex(ix))
 
 ## Live checkpoints
 
-`WithLiveCheckpoints` reports block boundaries as chunks are resolved, which
-lets a long-running consumer persist resumable checkpoints without building
-a separate index pass. Each `Checkpoint` carries the compressed bit offset,
+`WithLiveCheckpoints` reports block boundaries in stream order on every
+decode path, which lets a long-running consumer persist resumable
+checkpoints without building a separate index pass. A checkpoint is never
+ahead of the plain text: `Checkpoint.Uncompressed` is at most the bytes the
+Reader has returned, counting those of the call the callback runs in. Each `Checkpoint` carries the compressed bit offset,
 the uncompressed offset, and (when non-zero) a copy of the 32 KiB window
 preceding that offset.
 

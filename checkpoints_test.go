@@ -35,115 +35,191 @@ func deflateFlushed(t *testing.T, data []byte, block int) []byte {
 	return b.Bytes()
 }
 
+// readCheckingCheckpoints drains r with small Reads and fails if a live
+// checkpoint (appended to *got by the callback) is ahead of the plain text
+// returned so far.
+func readCheckingCheckpoints(t *testing.T, name string, r *Reader, got *[]Checkpoint) {
+	t.Helper()
+	buf := make([]byte, 4<<10)
+	var read int64
+	for {
+		n, err := r.Read(buf)
+		read += int64(n)
+		if k := len(*got); k > 0 && (*got)[k-1].Uncompressed > read {
+			t.Fatalf("%s: checkpoint at %d ahead of %d bytes read", name, (*got)[k-1].Uncompressed, read)
+		}
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestLiveCheckpointsMatchIndexPoints checks that live checkpoints and a kept
+// index match BuildIndex on every decode path, including stream-only sources
+// with one worker, and that no checkpoint runs ahead of Read.
 func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 	payload := makePayload(801, 1<<20)
-	comp := gzFlushed(t, payload, 64<<10)
-	ra := bytes.NewReader(comp)
-	ix, err := BuildIndex(ra, int64(len(comp)), WithIndexSpacing(1))
-	if err != nil {
-		t.Fatalf("BuildIndex: %v", err)
+	half := len(payload) / 2
+	inputs := map[string][]byte{
+		"single":  gzFlushed(t, payload, 64<<10),
+		"members": append(gzFlushed(t, payload[:half], 64<<10), gzFlushed(t, payload[half:], 64<<10)...),
 	}
-	for _, workers := range []int{1, 4} {
-		var got []Checkpoint
-		r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers), WithIndexSpacing(1), WithLiveCheckpoints(func(c Checkpoint) {
-			got = append(got, c)
-		}))
+	ref := map[string][]Checkpoint{}
+	for inName, comp := range inputs {
+		ix, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), WithIndexSpacing(1))
 		if err != nil {
-			t.Fatalf("w%d: NewReaderWithOptions: %v", workers, err)
+			t.Fatalf("%s: BuildIndex: %v", inName, err)
 		}
-		_, err = io.ReadAll(r)
-		r.Close()
-		if err != nil {
-			t.Fatalf("w%d: ReadAll: %v", workers, err)
-		}
-		if len(got) != len(ix.Points) {
-			t.Fatalf("w%d: checkpoint count: got %d, want %d", workers, len(got), len(ix.Points))
-		}
-		for i, c := range got {
-			pt := ix.Points[i]
-			wantBit := pt.CmpOffset*8 - int64(pt.Bits)
-			if c.CompressedBit != wantBit || c.Uncompressed != pt.UncmpOffset {
-				t.Fatalf("w%d: checkpoint %d: got (%d,%d), want (%d,%d)", workers, i, c.CompressedBit, c.Uncompressed, wantBit, pt.UncmpOffset)
-			}
-			if c.Uncompressed == 0 {
-				if c.Window != nil {
-					t.Fatalf("w%d: checkpoint %d at offset 0: expected nil window", workers, i)
+		for _, src := range []string{"at", "stream"} {
+			for _, workers := range []int{1, 4} {
+				name := fmt.Sprintf("%s %s w%d", inName, src, workers)
+				var in io.Reader = bytes.NewReader(comp)
+				if src == "stream" {
+					in = readerOnly{bytes.NewReader(comp)}
 				}
-			} else {
-				start := int(c.Uncompressed) - len(c.Window)
-				if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
-					t.Fatalf("w%d: checkpoint %d: window mismatch", workers, i)
+				var got []Checkpoint
+				r, err := NewReaderWithOptions(in, WithWorkers(workers), WithIndexSpacing(1), WithKeepIndex(true), WithLiveCheckpoints(func(c Checkpoint) {
+					got = append(got, c)
+				}))
+				if err != nil {
+					t.Fatalf("%s: NewReaderWithOptions: %v", name, err)
+				}
+				readCheckingCheckpoints(t, name, r, &got)
+				kept, err := r.Index()
+				r.Close()
+				if err != nil {
+					t.Fatalf("%s: Index: %v", name, err)
+				}
+				if len(kept.Points) != len(ix.Points) || kept.UncompressedSize != ix.UncompressedSize {
+					t.Fatalf("%s: kept index: %d points, size %d; want %d, %d", name, len(kept.Points), kept.UncompressedSize, len(ix.Points), ix.UncompressedSize)
+				}
+				for i, pt := range kept.Points {
+					want := ix.Points[i]
+					if pt.CmpOffset != want.CmpOffset || pt.Bits != want.Bits || pt.UncmpOffset != want.UncmpOffset {
+						t.Fatalf("%s: kept point %d: got %+v, want %+v", name, i, pt, want)
+					}
+				}
+				// Every path reports the same checkpoints. For one member they
+				// are the index points; at a member boundary the index keeps
+				// the end of the previous member instead of the next start.
+				if len(got) == 0 {
+					t.Fatalf("%s: no live checkpoints", name)
+				}
+				want := ref[inName]
+				if want == nil && inName == "single" {
+					for _, pt := range ix.Points {
+						want = append(want, Checkpoint{CompressedBit: pt.CmpOffset*8 - int64(pt.Bits), Uncompressed: pt.UncmpOffset})
+					}
+				}
+				if want == nil {
+					ref[inName] = got
+					want = got
+				}
+				if len(got) != len(want) {
+					t.Fatalf("%s: %d checkpoints, want %d", name, len(got), len(want))
+				}
+				for i, c := range got {
+					if c.CompressedBit != want[i].CompressedBit || c.Uncompressed != want[i].Uncompressed {
+						t.Fatalf("%s: checkpoint %d: got (%d,%d), want (%d,%d)", name, i, c.CompressedBit, c.Uncompressed, want[i].CompressedBit, want[i].Uncompressed)
+					}
+					if c.Uncompressed == 0 {
+						if c.Window != nil {
+							t.Fatalf("%s: checkpoint %d at offset 0: expected nil window", name, i)
+						}
+					} else {
+						start := int(c.Uncompressed) - len(c.Window)
+						if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
+							t.Fatalf("%s: checkpoint %d: window mismatch", name, i)
+						}
+					}
 				}
 			}
 		}
 	}
 }
 
-// TestLiveCheckpointsRaw checks raw-stream live checkpoints on both decode
-// paths, with and without windows: strictly increasing, not ahead of the
-// data ReadBuffer has returned, and decoding resumes correctly at each.
+// TestLiveCheckpointsRaw checks raw-stream live checkpoints on every decode
+// path, with and without windows: strictly increasing, not ahead of the data
+// ReadBuffer or Read has returned, and decoding resumes correctly at each.
 func TestLiveCheckpointsRaw(t *testing.T) {
 	payload := makePayload(802, 1<<20)
 	comp := deflateFlushed(t, payload, 64<<10)
-	for _, workers := range []int{1, 8} {
-		for _, windows := range []bool{true, false} {
-			name := fmt.Sprintf("w%d windows=%v", workers, windows)
-			var got []Checkpoint
-			var delivered int64
-			var pendingCheck []int // checkpoints fired during the current ReadBuffer
-			r, err := NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), WithWorkers(workers), WithLiveCheckpointWindows(windows), WithLiveCheckpoints(func(c Checkpoint) {
-				pendingCheck = append(pendingCheck, len(got))
-				got = append(got, c)
-			}))
-			if err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
-			for {
-				b, err := r.ReadBuffer()
-				delivered += int64(len(b))
-				for _, i := range pendingCheck {
-					if got[i].Uncompressed > delivered {
-						t.Fatalf("%s: checkpoint %d at %d ahead of %d bytes read", name, i, got[i].Uncompressed, delivered)
+	for _, src := range []string{"at", "stream"} {
+		for _, small := range []bool{false, true} {
+			for _, workers := range []int{1, 8} {
+				for _, windows := range []bool{true, false} {
+					name := fmt.Sprintf("%s small=%v w%d windows=%v", src, small, workers, windows)
+					var got []Checkpoint
+					var delivered int64
+					var pendingCheck []int // checkpoints fired during the current ReadBuffer
+					opts := []Option{WithWorkers(workers), WithLiveCheckpointWindows(windows), WithLiveCheckpoints(func(c Checkpoint) {
+						pendingCheck = append(pendingCheck, len(got))
+						got = append(got, c)
+					})}
+					var r *Reader
+					var err error
+					if src == "stream" {
+						r, err = NewRawReader(readerOnly{bytes.NewReader(comp)}, opts...)
+					} else {
+						r, err = NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), opts...)
 					}
-				}
-				pendingCheck = pendingCheck[:0]
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					t.Fatalf("%s: %v", name, err)
-				}
-			}
-			r.Close()
-			if len(got) < 8 {
-				t.Fatalf("%s: only %d checkpoints", name, len(got))
-			}
-			for i, c := range got {
-				if i > 0 && (c.CompressedBit <= got[i-1].CompressedBit || c.Uncompressed <= got[i-1].Uncompressed) {
-					t.Fatalf("%s: checkpoint %d: (%d,%d) not after (%d,%d)", name, i, c.CompressedBit, c.Uncompressed, got[i-1].CompressedBit, got[i-1].Uncompressed)
-				}
-				want := payload[max(0, int(c.Uncompressed)-maxMatchOffset):c.Uncompressed]
-				switch {
-				case !windows && c.Window != nil:
-					t.Fatalf("%s: checkpoint %d has a window", name, i)
-				case windows && c.Uncompressed > 0 && !bytes.Equal(c.Window, want):
-					t.Fatalf("%s: checkpoint %d: window mismatch at %d", name, i, c.Uncompressed)
-				}
-				if i%5 != 0 {
-					continue
-				}
-				// Resume from the caller's own copy of the plain text.
-				var dict []byte
-				if c.Uncompressed > 0 {
-					dict = want
-				}
-				d, err := newIndexedDecoder(bytes.NewReader(comp), int64(len(comp)), c.CompressedBit, dict, rawOptionsForTest(), nil)
-				if err != nil {
-					t.Fatalf("%s: resume at checkpoint %d: %v", name, i, err)
-				}
-				buf := make([]byte, min(64<<10, len(payload)-int(c.Uncompressed)))
-				if _, err := io.ReadFull(d, buf); err != nil || !bytes.Equal(buf, payload[c.Uncompressed:int(c.Uncompressed)+len(buf)]) {
-					t.Fatalf("%s: resume at checkpoint %d (%d): err %v or mismatch", name, i, c.Uncompressed, err)
+					if err != nil {
+						t.Fatalf("%s: %v", name, err)
+					}
+					for !small {
+						b, err := r.ReadBuffer()
+						delivered += int64(len(b))
+						for _, i := range pendingCheck {
+							if got[i].Uncompressed > delivered {
+								t.Fatalf("%s: checkpoint %d at %d ahead of %d bytes read", name, i, got[i].Uncompressed, delivered)
+							}
+						}
+						pendingCheck = pendingCheck[:0]
+						if err == io.EOF {
+							break
+						}
+						if err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+					}
+					if small {
+						readCheckingCheckpoints(t, name, r, &got)
+					}
+					r.Close()
+					if len(got) < 8 {
+						t.Fatalf("%s: only %d checkpoints", name, len(got))
+					}
+					for i, c := range got {
+						if i > 0 && (c.CompressedBit <= got[i-1].CompressedBit || c.Uncompressed <= got[i-1].Uncompressed) {
+							t.Fatalf("%s: checkpoint %d: (%d,%d) not after (%d,%d)", name, i, c.CompressedBit, c.Uncompressed, got[i-1].CompressedBit, got[i-1].Uncompressed)
+						}
+						want := payload[max(0, int(c.Uncompressed)-maxMatchOffset):c.Uncompressed]
+						switch {
+						case !windows && c.Window != nil:
+							t.Fatalf("%s: checkpoint %d has a window", name, i)
+						case windows && c.Uncompressed > 0 && !bytes.Equal(c.Window, want):
+							t.Fatalf("%s: checkpoint %d: window mismatch at %d", name, i, c.Uncompressed)
+						}
+						if i%5 != 0 {
+							continue
+						}
+						// Resume from the caller's own copy of the plain text.
+						var dict []byte
+						if c.Uncompressed > 0 {
+							dict = want
+						}
+						d, err := newIndexedDecoder(bytes.NewReader(comp), int64(len(comp)), c.CompressedBit, dict, rawOptionsForTest(), nil)
+						if err != nil {
+							t.Fatalf("%s: resume at checkpoint %d: %v", name, i, err)
+						}
+						buf := make([]byte, min(64<<10, len(payload)-int(c.Uncompressed)))
+						if _, err := io.ReadFull(d, buf); err != nil || !bytes.Equal(buf, payload[c.Uncompressed:int(c.Uncompressed)+len(buf)]) {
+							t.Fatalf("%s: resume at checkpoint %d (%d): err %v or mismatch", name, i, c.Uncompressed, err)
+						}
+					}
 				}
 			}
 		}

@@ -158,8 +158,6 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 		return nil
 	}
 	if opts.KeepIndex || opts.LiveCheckpoints != nil {
-		// Checkpoints need block boundaries, which the sequential inflater
-		// does not report, and random access to read member trailers.
 		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
 			var hdr Header
 			var deflateOff int64
@@ -183,8 +181,10 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 	if s == nil {
 		s = &seqReader{}
 	}
-	hdr, err := s.reset(r, opts)
-	z.use(s, hdr, nil)
+	ix := opts.captureIndex(size)
+	cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints, opts.LiveCheckpointWindows)
+	hdr, err := s.reset(r, opts, cp)
+	z.use(s, hdr, ix)
 	return err
 }
 
@@ -295,10 +295,18 @@ type seqReader struct {
 	raw         bool
 	endBit      int64  // set at io.EOF: just past the stream's data
 	chunk       []byte // ReadBuffer staging
+
+	cp         *checkpointer
+	windowSize int
+	total      int64 // bytes returned so far
+	base       int64 // byte offset of the current deflate stream
+	memberUnc  int64 // total at the current member's start
+	started    bool  // a deflate stream has been started
 }
 
-// reset prepares s to decode r and returns the first member's header.
-func (s *seqReader) reset(r io.Reader, opts options) (Header, error) {
+// reset prepares s to decode r and returns the first member's header. cp,
+// which may be nil, receives every block boundary.
+func (s *seqReader) reset(r io.Reader, opts options, cp *checkpointer) (Header, error) {
 	*s = seqReader{
 		r:           newPushbackReader(r),
 		dec:         s.dec,
@@ -306,6 +314,8 @@ func (s *seqReader) reset(r io.Reader, opts options) (Header, error) {
 		multistream: opts.Multistream,
 		raw:         opts.raw,
 		endBit:      -1,
+		cp:          cp,
+		windowSize:  opts.WindowSize,
 	}
 	if s.raw {
 		s.err = s.resetInflater()
@@ -322,11 +332,25 @@ func (s *seqReader) end() int64 { return s.endBit }
 
 // resetInflater starts a deflate stream at the reader's current position.
 func (s *seqReader) resetInflater() error {
-	if s.dec == nil {
-		s.dec = newSeqDecoder(s.r)
-		return s.dec.err
+	s.base, s.memberUnc = s.r.off, s.total
+	if s.started {
+		s.cp.member(s.base*8, s.total)
 	}
-	return s.dec.Reset(s.r, nil)
+	s.started = true
+	if s.dec == nil || s.dec.ws != max(s.windowSize, maxMatchOffset) {
+		s.dec = newSeqDecoder(s.r, s.windowSize)
+	} else if err := s.dec.Reset(s.r, nil); err != nil {
+		return err
+	}
+	s.dec.block = nil
+	if s.cp != nil {
+		s.dec.block = s.block
+	}
+	return s.dec.err
+}
+
+func (s *seqReader) block(bit, produced int64) {
+	s.cp.block(s.base*8+bit, s.memberUnc+produced, s.dec.window)
 }
 
 func (s *seqReader) readString() (string, error) {
@@ -417,6 +441,12 @@ func (s *seqReader) Read(p []byte) (n int, err error) {
 	if s.err != nil {
 		return 0, s.err
 	}
+	defer func() {
+		s.total += int64(n)
+		if s.err == io.EOF {
+			s.cp.finish(s.total)
+		}
+	}()
 	if s.raw {
 		n, s.err = s.dec.Read(p)
 		if s.err == io.EOF {

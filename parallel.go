@@ -204,7 +204,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		verifyCRC:    opts.VerifyCRC && !opts.raw,
 		ms:           opts.Multistream && !opts.raw,
 		markMode:     markModeFor(opts, ix),
-		cp:           newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints, opts.LiveCheckpointWindows),
+		cp:           newDeferredCheckpointer(ix, opts),
 		ctx:          ctx,
 		cancel:       cancel,
 		chCh:         make(chan *parTask, max(64, 4*workers)),
@@ -855,6 +855,8 @@ type parallelReader struct {
 	pending []byte
 	err     error
 	closed  bool
+
+	delivered int64 // bytes handed to the caller
 }
 
 func newParallelReader(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*parallelReader, error) {
@@ -867,6 +869,21 @@ func newParallelReader(ra io.ReaderAt, base, end int64, opts options, ix *Index)
 
 func (p *parallelReader) end() int64 { return p.dec.endBit }
 
+// deliver accounts for n bytes handed to the caller and releases the live
+// checkpoints they reach: a chunk's boundaries are confirmed when it is
+// resolved, before Read has returned all of it.
+func (p *parallelReader) deliver(n int) {
+	p.delivered += int64(n)
+	p.cp().release(p.delivered)
+}
+
+func (p *parallelReader) cp() *checkpointer {
+	if p.stream != nil {
+		return p.stream.dec.cp
+	}
+	return p.dec.cp
+}
+
 func (p *parallelReader) setMultistream(v bool) {
 	if p.dec != nil {
 		p.dec.ms = v
@@ -876,6 +893,12 @@ func (p *parallelReader) setMultistream(v bool) {
 // ReadBuffer returns the next decoded chunk without copying. The returned
 // slice is valid until the next call to Read, ReadBuffer, or Close.
 func (p *parallelReader) ReadBuffer() ([]byte, error) {
+	b, err := p.readBuffer()
+	p.deliver(len(b))
+	return b, err
+}
+
+func (p *parallelReader) readBuffer() ([]byte, error) {
 	if len(p.pending) > 0 {
 		b := p.pending
 		p.pending = nil
@@ -908,14 +931,17 @@ func (p *parallelReader) Read(b []byte) (int, error) {
 		}
 		return 0, nil
 	}
-	data, err := p.ReadBuffer()
+	data, err := p.readBuffer()
 	if len(data) == 0 {
+		// The stream's last boundary is confirmed with io.EOF.
+		p.deliver(0)
 		return 0, err
 	}
 	n := copy(b, data)
 	if n < len(data) {
 		p.pending = data[n:]
 	}
+	p.deliver(n)
 	return n, nil
 }
 

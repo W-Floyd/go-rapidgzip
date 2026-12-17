@@ -13,6 +13,19 @@ type checkpointer struct {
 	liveWindows bool
 	liveLastBit int64
 	liveLastUnc int64
+	// deferred queues live checkpoints until release, for decoders that
+	// confirm boundaries before the caller has read up to them.
+	deferred bool
+	queue    []Checkpoint
+}
+
+// newDeferredCheckpointer queues live checkpoints until release.
+func newDeferredCheckpointer(ix *Index, opts options) *checkpointer {
+	c := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints, opts.LiveCheckpointWindows)
+	if c != nil {
+		c.deferred = true
+	}
+	return c
 }
 
 // newCheckpointer returns nil when neither ix nor live is set.
@@ -59,10 +72,31 @@ func (c *checkpointer) block(bit, unc int64, window func() []byte) *Point {
 				win = append([]byte(nil), w...)
 			}
 		}
-		c.live(Checkpoint{CompressedBit: bit, Uncompressed: unc, Window: win})
+		cp := Checkpoint{CompressedBit: bit, Uncompressed: unc, Window: win}
+		if c.deferred {
+			c.queue = append(c.queue, cp)
+		} else {
+			c.live(cp)
+		}
 		c.liveLastBit, c.liveLastUnc = bit, unc
 	}
 	return pt
+}
+
+// release calls live for the queued checkpoints at or before read, the
+// uncompressed bytes the caller has been given.
+func (c *checkpointer) release(read int64) {
+	if c == nil || len(c.queue) == 0 {
+		return
+	}
+	i := 0
+	for i < len(c.queue) && c.queue[i].Uncompressed <= read {
+		c.live(c.queue[i])
+		c.queue[i] = Checkpoint{}
+		i++
+	}
+	n := copy(c.queue, c.queue[i:])
+	c.queue = c.queue[:n]
 }
 
 // member records the first deflate block of a member after the first.

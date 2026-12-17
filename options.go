@@ -190,8 +190,11 @@ func WithKeepIndex(v bool) Option { return func(o *options) { o.KeepIndex = v } 
 func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindows = v } }
 
 // WithLiveCheckpoints calls fn for every confirmed deflate block boundary as
-// decoding progresses. By the time the Read or ReadBuffer call during which
-// fn runs returns, the Reader has decoded at least Uncompressed bytes.
+// decoding progresses, in stream order, on every decode path. fn runs during
+// a Read, ReadBuffer or WriteTo call, never ahead of the plain text:
+// Checkpoint.Uncompressed is at most the bytes the Reader has returned,
+// counting those of the call fn runs in. It may run in a later call than the
+// one that returned the boundary's last byte.
 func WithLiveCheckpoints(fn LiveCheckpoint) Option {
 	return func(o *options) { o.LiveCheckpoints = fn }
 }

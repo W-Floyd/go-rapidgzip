@@ -183,10 +183,16 @@ type seqDecoder struct {
 	free     [][]byte
 	finished bool
 	err      error
+
+	ws       int   // window kept for checkpoints
+	produced int64 // bytes decoded since Reset
+	// block, when set, is called before each block with its bit offset from
+	// the last Reset and the bytes decoded before it.
+	block func(bit, produced int64)
 }
 
-func newSeqDecoder(pb *pushbackReader) *seqDecoder {
-	d := &seqDecoder{pb: pb}
+func newSeqDecoder(pb *pushbackReader, windowSize int) *seqDecoder {
+	d := &seqDecoder{pb: pb, ws: max(windowSize, maxMatchOffset)}
 	_ = d.Reset(pb, nil)
 	return d
 }
@@ -204,6 +210,7 @@ func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 	d.off = 0
 	d.finished = false
 	d.err = nil
+	d.produced = 0
 	d.inf = &inflater{
 		br: newBitReader(d.adapter, -1, 0),
 		sink: func(b []byte) error {
@@ -224,10 +231,11 @@ func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 			}
 			copy(c, b)
 			d.chunks = append(d.chunks, c)
+			d.produced += int64(len(b))
 			return nil
 		},
 	}
-	d.inf.dict.init(maxMatchOffset, nil)
+	d.inf.dict.init(d.ws, nil)
 	if err := d.inf.br.init(0); err != nil {
 		d.err = err
 		return err
@@ -275,6 +283,11 @@ func (d *seqDecoder) Read(p []byte) (int, error) {
 		if d.finished {
 			return 0, io.EOF
 		}
+		// Only now, with all earlier output returned, so a checkpoint never
+		// runs ahead of the caller.
+		if d.block != nil {
+			d.block(d.inf.br.bitPos, d.produced)
+		}
 		err := d.inf.nextBlock()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -319,6 +332,8 @@ func (d *seqDecoder) advance() {
 		d.head = 0
 	}
 }
+
+func (d *seqDecoder) window() []byte { return d.inf.dict.window(d.ws) }
 
 // endBit is the bit offset, from the last Reset, just past the final block.
 func (d *seqDecoder) endBit() int64 { return d.inf.br.bitPos }
