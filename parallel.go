@@ -45,19 +45,12 @@ type parDecoder struct {
 	maxOut    int
 	verifyCRC bool
 	ms        bool
-	spacing   int64
 	ws        int
 	histMax   int
 	readAhead int
 
-	keepIndex      bool
-	markMode       markMode
-	ix             *Index
-	lastPoint      int64
-	needFirst      bool
-	liveCheckpoint LiveCheckpoint
-	liveLastBit    int64
-	liveLastUnc    int64
+	markMode markMode
+	cp       *checkpointer
 
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -68,9 +61,6 @@ type parDecoder struct {
 
 	finished     bool
 	fatal        error
-	inMember     bool
-	curHeader    Header
-	onHeader     func(Header)
 	deflateBit   int64
 	memberStart  int64 // absolute uncompressed offset of current member
 	curBit       int64
@@ -223,42 +213,33 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &parDecoder{
-		ra:             ra,
-		size:           end,
-		opts:           opts,
-		workers:        workers,
-		initStep:       step,
-		compStep:       step,
-		gridPos:        []int64{deflateOff * 8},
-		maxOut:         parMaxOutAuto(opts, autoChunk),
-		verifyCRC:      opts.VerifyCRC && !opts.raw,
-		ms:             opts.Multistream && !opts.raw,
-		spacing:        int64(opts.IndexSpacing),
-		ws:             ws,
-		histMax:        histMax,
-		readAhead:      opts.ReadAhead,
-		keepIndex:      opts.KeepIndex && ix != nil,
-		markMode:       markModeFor(opts, ix),
-		liveCheckpoint: opts.LiveCheckpoints,
-		liveLastBit:    -1,
-		liveLastUnc:    -1,
-		ix:             ix,
-		ctx:            ctx,
-		cancel:         cancel,
-		chCh:           make(chan *parTask, max(64, 4*workers)),
-		lastPoint:      -1,
-		needFirst:      true,
-		inMember:       true,
-		curHeader:      hdr,
-		deflateBit:     deflateOff * 8,
-		memberStart:    0,
-		curBit:         deflateOff * 8,
-		curUnc:         0,
-		pendingTasks:   make(map[int]*parTask),
-		bgzf:           bgzfMode,
-		blocks:         bgzfBlocks,
-		autoChunk:      autoChunk,
-		raw:            opts.raw,
+		ra:           ra,
+		size:         end,
+		opts:         opts,
+		workers:      workers,
+		initStep:     step,
+		compStep:     step,
+		gridPos:      []int64{deflateOff * 8},
+		maxOut:       parMaxOutAuto(opts, autoChunk),
+		verifyCRC:    opts.VerifyCRC && !opts.raw,
+		ms:           opts.Multistream && !opts.raw,
+		ws:           ws,
+		histMax:      histMax,
+		readAhead:    opts.ReadAhead,
+		markMode:     markModeFor(opts, ix),
+		cp:           newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints),
+		ctx:          ctx,
+		cancel:       cancel,
+		chCh:         make(chan *parTask, max(64, 4*workers)),
+		deflateBit:   deflateOff * 8,
+		memberStart:  0,
+		curBit:       deflateOff * 8,
+		curUnc:       0,
+		pendingTasks: make(map[int]*parTask),
+		bgzf:         bgzfMode,
+		blocks:       bgzfBlocks,
+		autoChunk:    autoChunk,
+		raw:          opts.raw,
 	}
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -658,52 +639,14 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 			return nil, err
 		}
 	}
-	var used []uint16
-	if d.keepIndex && d.ix != nil && d.opts.SparseWindows && hasSpans {
-		for _, mk := range ch.marks {
-			absUnc := d.curUnc + int64(mk.out)
-			if (d.needFirst || absUnc-d.lastPoint >= d.spacing) && !d.needFirst && mk.out == 0 {
-				used = ch.spans.usedWindowIndices()
-				break
+	for _, mk := range ch.marks {
+		pt := d.cp.block(mk.bitPos, d.curUnc+int64(mk.out), func() []byte { return d.windowAt(out, mk.out) })
+		// Only a point at exactly the chunk start has a window whose marker
+		// usage this chunk fully describes.
+		if pt != nil && pt.Window != nil && mk.out == 0 && hasSpans && d.opts.SparseWindows {
+			if used := ch.spans.usedWindowIndices(); len(used) > 0 {
+				pt.UsedWindow = used
 			}
-		}
-	}
-	if d.keepIndex && d.ix != nil {
-		for _, mk := range ch.marks {
-			absUnc := d.curUnc + int64(mk.out)
-			if d.needFirst || absUnc-d.lastPoint >= d.spacing {
-				var win []byte
-				if !d.needFirst {
-					win = d.windowAt(out, mk.out)
-				}
-				addCheckpoint(d.ix, mk.bitPos, absUnc, win)
-				// Only a checkpoint at exactly the chunk start has a window
-				// whose marker usage is fully described by this chunk.
-				if d.opts.SparseWindows && !d.needFirst && mk.out == 0 && len(used) > 0 {
-					d.ix.Points[len(d.ix.Points)-1].UsedWindow = used
-				}
-				d.needFirst = false
-				d.lastPoint = absUnc
-			}
-		}
-	}
-	if d.liveCheckpoint != nil {
-		for _, mk := range ch.marks {
-			absUnc := d.curUnc + int64(mk.out)
-			if mk.bitPos <= d.liveLastBit || absUnc <= d.liveLastUnc {
-				continue
-			}
-			var win []byte
-			if mk.out > 0 || len(d.hist) > 0 {
-				win = append([]byte(nil), d.windowAt(out, mk.out)...)
-			}
-			d.liveCheckpoint(Checkpoint{
-				CompressedBit: mk.bitPos,
-				Uncompressed:  absUnc,
-				Window:        win,
-			})
-			d.liveLastBit = mk.bitPos
-			d.liveLastUnc = absUnc
 		}
 	}
 	if d.verifyCRC {
@@ -744,11 +687,7 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	return out, nil
 }
 
-func (d *parDecoder) finishIndex() {
-	if d.keepIndex && d.ix != nil {
-		d.ix.UncompressedSize = d.curUnc
-	}
-}
+func (d *parDecoder) finishIndex() { d.cp.finish(d.curUnc) }
 
 func (d *parDecoder) finishMember() error {
 	if d.raw {
@@ -779,7 +718,7 @@ func (d *parDecoder) finishMember() error {
 		d.finishIndex()
 		return nil
 	}
-	hdr, deflateOff, err := parseMemberHeader(d.ra, d.size, nextOff)
+	_, deflateOff, err := parseMemberHeader(d.ra, d.size, nextOff)
 	if errors.Is(err, io.EOF) {
 		d.finished = true
 		d.finishIndex()
@@ -794,21 +733,11 @@ func (d *parDecoder) finishMember() error {
 	d.pendingTasks = make(map[int]*parTask)
 	d.gen++
 	d.memberStart = memberEnd
-	d.curHeader = hdr
-	if d.onHeader != nil {
-		d.onHeader(hdr)
-	}
 	d.deflateBit = deflateOff * 8
 	d.curBit = d.deflateBit
 	d.curUnc = d.memberStart
 	d.hist = nil
-	if d.keepIndex && d.ix != nil && d.memberStart-d.lastPoint >= d.spacing {
-		addCheckpoint(d.ix, d.deflateBit, d.memberStart, nil)
-		d.lastPoint = d.memberStart
-		d.needFirst = false
-	}
-	d.liveLastBit = -1
-	d.liveLastUnc = -1
+	d.cp.member(d.deflateBit, d.memberStart)
 	d.curGrid = 0
 	d.nextSched = 0
 	d.gridPos = append(d.gridPos[:0], d.deflateBit)

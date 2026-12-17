@@ -1,0 +1,83 @@
+package gzip
+
+// checkpointer turns the block boundaries a decoder confirms, in stream
+// order, into index points and live checkpoint callbacks. A nil
+// *checkpointer records nothing.
+type checkpointer struct {
+	ix        *Index // nil: no index capture
+	spacing   int64
+	lastPoint int64
+	needFirst bool // next boundary is the stream's first point (windowless)
+
+	live        LiveCheckpoint
+	liveLastBit int64
+	liveLastUnc int64
+}
+
+// newCheckpointer returns nil when neither ix nor live is set.
+func newCheckpointer(ix *Index, spacing int, live LiveCheckpoint) *checkpointer {
+	if ix == nil && live == nil {
+		return nil
+	}
+	return &checkpointer{
+		ix:          ix,
+		spacing:     int64(spacing),
+		lastPoint:   -1,
+		needFirst:   true,
+		live:        live,
+		liveLastBit: -1,
+		liveLastUnc: -1,
+	}
+}
+
+// block records a deflate block starting at bit with unc uncompressed bytes
+// before it. window returns up to WindowSize preceding bytes and is called
+// only when needed. It returns the index point added, or nil.
+func (c *checkpointer) block(bit, unc int64, window func() []byte) *Point {
+	if c == nil {
+		return nil
+	}
+	var pt *Point
+	if c.ix != nil && (c.needFirst || unc-c.lastPoint >= c.spacing) {
+		var win []byte
+		if !c.needFirst {
+			win = window()
+		}
+		addCheckpoint(c.ix, bit, unc, win)
+		pt = &c.ix.Points[len(c.ix.Points)-1]
+		c.needFirst = false
+		c.lastPoint = unc
+	}
+	// A boundary can repeat at the same offset (zero-length or stored
+	// blocks after a speculative candidate); report each position once.
+	if c.live != nil && bit > c.liveLastBit && unc > c.liveLastUnc {
+		var win []byte
+		if w := window(); len(w) > 0 {
+			win = append([]byte(nil), w...)
+		}
+		c.live(Checkpoint{CompressedBit: bit, Uncompressed: unc, Window: win})
+		c.liveLastBit, c.liveLastUnc = bit, unc
+	}
+	return pt
+}
+
+// member records the first deflate block of a member after the first.
+// Index points there carry no window: the member starts with an empty one.
+func (c *checkpointer) member(bit, unc int64) {
+	if c == nil {
+		return
+	}
+	if c.ix != nil && unc-c.lastPoint >= c.spacing {
+		addCheckpoint(c.ix, bit, unc, nil)
+		c.lastPoint = unc
+		c.needFirst = false
+	}
+	c.liveLastBit, c.liveLastUnc = -1, -1
+}
+
+// finish records the stream's total uncompressed size.
+func (c *checkpointer) finish(unc int64) {
+	if c != nil && c.ix != nil {
+		c.ix.UncompressedSize = unc
+	}
+}

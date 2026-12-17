@@ -142,7 +142,7 @@ func TestIndexDeterminismAcrossSpacingAndWorkers(t *testing.T) {
 		} else {
 			bitPos = pt.CmpOffset*8 - int64(pt.Bits)
 		}
-		d, err := newIndexedDecoder(bytes.NewReader(comp), int64(len(comp)), bitPos, pt.Window, defaultOptions(), nil, false)
+		d, err := newIndexedDecoder(bytes.NewReader(comp), int64(len(comp)), bitPos, pt.Window, defaultOptions(), nil)
 		if err != nil {
 			t.Fatalf("point %d: %v", i, err)
 		}

@@ -135,7 +135,7 @@ func pointBitPos(pt *Point) int64 {
 func decodeIndexChunk(ra io.ReaderAt, size int64, opts options, pts []Point, idx int, chunkEnd int64) ([]byte, error) {
 	pt := &pts[idx]
 	bitPos := pointBitPos(pt)
-	d, err := newIndexedDecoderAt(ra, size, bitPos, pt.Window, opts, nil, false, pt.Window == nil)
+	d, err := newIndexedDecoder(ra, size, bitPos, pt.Window, opts, nil)
 	if err != nil {
 		return nil, err
 	}

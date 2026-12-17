@@ -38,7 +38,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithKeepIndex(v)` | `false` | Record confirmed checkpoints; export via `Reader.Index()`. |
 | `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
 | `WithSparseWindows(v)` | `false` | Store index windows compressed/sparse instead of dense (not readable by `indexed_gzip`). |
-| `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary (parallel and sequential paths). |
+| `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. With `WithWorkers(1)` the source must implement `io.ReaderAt`. |
 
 ## Raw DEFLATE streams
 

@@ -42,34 +42,37 @@ func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildIndex: %v", err)
 	}
-	var got []Checkpoint
-	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithIndexSpacing(1), WithLiveCheckpoints(func(c Checkpoint) {
-		got = append(got, c)
-	}))
-	if err != nil {
-		t.Fatalf("NewReaderWithOptions: %v", err)
-	}
-	defer r.Close()
-	if _, err := io.ReadAll(r); err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if len(got) != len(ix.Points) {
-		t.Fatalf("checkpoint count: got %d, want %d", len(got), len(ix.Points))
-	}
-	for i, c := range got {
-		pt := ix.Points[i]
-		wantBit := pt.CmpOffset*8 - int64(pt.Bits)
-		if c.CompressedBit != wantBit || c.Uncompressed != pt.UncmpOffset {
-			t.Fatalf("checkpoint %d: got (%d,%d), want (%d,%d)", i, c.CompressedBit, c.Uncompressed, wantBit, pt.UncmpOffset)
+	for _, workers := range []int{1, 4} {
+		var got []Checkpoint
+		r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers), WithIndexSpacing(1), WithLiveCheckpoints(func(c Checkpoint) {
+			got = append(got, c)
+		}))
+		if err != nil {
+			t.Fatalf("w%d: NewReaderWithOptions: %v", workers, err)
 		}
-		if c.Uncompressed == 0 {
-			if c.Window != nil {
-				t.Fatalf("checkpoint %d at offset 0: expected nil window", i)
+		_, err = io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatalf("w%d: ReadAll: %v", workers, err)
+		}
+		if len(got) != len(ix.Points) {
+			t.Fatalf("w%d: checkpoint count: got %d, want %d", workers, len(got), len(ix.Points))
+		}
+		for i, c := range got {
+			pt := ix.Points[i]
+			wantBit := pt.CmpOffset*8 - int64(pt.Bits)
+			if c.CompressedBit != wantBit || c.Uncompressed != pt.UncmpOffset {
+				t.Fatalf("w%d: checkpoint %d: got (%d,%d), want (%d,%d)", workers, i, c.CompressedBit, c.Uncompressed, wantBit, pt.UncmpOffset)
 			}
-		} else {
-			start := int(c.Uncompressed) - len(c.Window)
-			if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
-				t.Fatalf("checkpoint %d: window mismatch", i)
+			if c.Uncompressed == 0 {
+				if c.Window != nil {
+					t.Fatalf("w%d: checkpoint %d at offset 0: expected nil window", workers, i)
+				}
+			} else {
+				start := int(c.Uncompressed) - len(c.Window)
+				if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
+					t.Fatalf("w%d: checkpoint %d: window mismatch", workers, i)
+				}
 			}
 		}
 	}
@@ -78,33 +81,31 @@ func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 func TestLiveCheckpointsRawDeduped(t *testing.T) {
 	payload := makePayload(802, 1<<20)
 	comp := deflateFlushed(t, payload, 64<<10)
-	var got []Checkpoint
-	r, err := NewRawReader(bytes.NewReader(comp), WithWorkers(8), WithLiveCheckpoints(func(c Checkpoint) {
-		got = append(got, c)
-	}))
-	if err != nil {
-		t.Fatalf("NewRawReader: %v", err)
-	}
-	defer r.Close()
-	if _, err := io.ReadAll(r); err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if len(got) == 0 {
-		t.Fatal("no checkpoints emitted")
-	}
-	for i, c := range got {
-		if i > 0 {
-			if c.CompressedBit <= got[i-1].CompressedBit {
-				t.Fatalf("checkpoint %d: non-increasing bit %d after %d", i, c.CompressedBit, got[i-1].CompressedBit)
-			}
-			if c.Uncompressed <= got[i-1].Uncompressed {
-				t.Fatalf("checkpoint %d: non-increasing offset %d after %d", i, c.Uncompressed, got[i-1].Uncompressed)
-			}
+	for _, workers := range []int{1, 8} {
+		var got []Checkpoint
+		r, err := NewRawReader(bytes.NewReader(comp), WithWorkers(workers), WithLiveCheckpoints(func(c Checkpoint) {
+			got = append(got, c)
+		}))
+		if err != nil {
+			t.Fatalf("w%d: NewRawReader: %v", workers, err)
 		}
-		if c.Uncompressed > 0 {
-			start := int(c.Uncompressed) - len(c.Window)
-			if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
-				t.Fatalf("checkpoint %d: window mismatch at %d", i, c.Uncompressed)
+		_, err = io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatalf("w%d: ReadAll: %v", workers, err)
+		}
+		if len(got) == 0 {
+			t.Fatalf("w%d: no checkpoints emitted", workers)
+		}
+		for i, c := range got {
+			if i > 0 && (c.CompressedBit <= got[i-1].CompressedBit || c.Uncompressed <= got[i-1].Uncompressed) {
+				t.Fatalf("w%d: checkpoint %d: (%d,%d) not after (%d,%d)", workers, i, c.CompressedBit, c.Uncompressed, got[i-1].CompressedBit, got[i-1].Uncompressed)
+			}
+			if c.Uncompressed > 0 {
+				start := int(c.Uncompressed) - len(c.Window)
+				if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
+					t.Fatalf("w%d: checkpoint %d: window mismatch at %d", workers, i, c.Uncompressed)
+				}
 			}
 		}
 	}

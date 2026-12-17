@@ -160,89 +160,60 @@ func addCheckpoint(ix *Index, bitPos, uncmp int64, window []byte) {
 	})
 }
 
-// indexedDecoder incrementally decodes a gzip file (possibly multistream)
-// starting at an arbitrary (bitPos, dict) checkpoint, invoking onPoint at
-// every deflate block boundary that needs a checkpoint.
+// indexedDecoder decodes a gzip file (possibly multistream) or raw DEFLATE
+// stream on one goroutine, starting at an arbitrary (bitPos, dict)
+// checkpoint, and reports every block boundary to cp.
 type indexedDecoder struct {
-	ra           io.ReaderAt
-	size         int64
-	opts         options
-	inf          *inflater
-	pending      []byte
-	decodedPos   int64 // absolute uncompressed offset after all decoded bytes
-	finished     bool
-	err          error
-	memberUncmp  int64
-	memberCrc    uint32
-	memberSize   uint32
-	wantIndex    bool
-	ix           *Index
-	spacing      int
-	lastPoint    int64
-	verifyCRC    bool
-	crcOpt       bool
-	partial      bool // started mid-member from an index checkpoint
-	multistream  bool
-	needFirstPnt bool
-	bitPos       int64
+	ra          io.ReaderAt
+	size        int64
+	opts        options
+	inf         *inflater
+	cp          *checkpointer
+	pending     []byte
+	decodedPos  int64 // absolute uncompressed offset after all decoded bytes
+	finished    bool
+	err         error
+	memberCrc   uint32
+	memberSize  uint32
+	verifyCRC   bool // for the current member
+	multistream bool
 }
 
-func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts options, ix *Index, startEmittingIndex bool) (*indexedDecoder, error) {
-	return newIndexedDecoderAt(ra, size, bitPos, dict, opts, ix, startEmittingIndex, dict == nil)
-}
-
-func newIndexedDecoderAt(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts options, ix *Index, startEmittingIndex, fullMember bool) (*indexedDecoder, error) {
-	ws := opts.WindowSize
-	spacing := opts.IndexSpacing
+// newIndexedDecoder starts decoding at bitPos. A nil dict means bitPos is a
+// member start, so that member's CRC can be verified.
+func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts options, cp *checkpointer) (*indexedDecoder, error) {
 	d := &indexedDecoder{
 		ra:          ra,
 		size:        size,
 		opts:        opts,
-		verifyCRC:   opts.VerifyCRC && fullMember && !opts.raw,
-		crcOpt:      opts.VerifyCRC && !opts.raw,
-		partial:     !fullMember,
+		cp:          cp,
+		verifyCRC:   opts.VerifyCRC && dict == nil && !opts.raw,
 		multistream: opts.Multistream,
-		ix:          ix,
-		spacing:     spacing,
-		wantIndex:   ix != nil,
-		bitPos:      bitPos,
 	}
-	inf, err := newInflater(ra, size, bitPos, dict, ws, func(b []byte) error {
-		d.pending = append(d.pending, b...)
-		d.decodedPos += int64(len(b))
-		if d.verifyCRC {
-			d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, b)
-			d.memberSize += uint32(len(b))
-		}
-		return nil
-	})
+	inf, err := newInflater(ra, size, bitPos, dict, opts.WindowSize, d.sink)
 	if err != nil {
 		return nil, err
 	}
 	d.inf = inf
-	if d.wantIndex && startEmittingIndex {
-		d.lastPoint = -1
-		d.needFirstPnt = true
-	} else {
-		d.lastPoint = -1
-	}
 	return d, nil
 }
+
+func (d *indexedDecoder) sink(b []byte) error {
+	d.pending = append(d.pending, b...)
+	d.decodedPos += int64(len(b))
+	if d.verifyCRC {
+		d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, b)
+		d.memberSize += uint32(len(b))
+	}
+	return nil
+}
+
+func (d *indexedDecoder) window() []byte { return d.inf.dict.window(d.opts.WindowSize) }
 
 // pump advances decoding until pending has some bytes, EOF, or error.
 func (d *indexedDecoder) pump() error {
 	for len(d.pending) == 0 && !d.finished && d.err == nil {
-		bitPos := d.inf.br.bitPos
-		uncmp := d.decodedPos
-		if d.wantIndex && (d.needFirstPnt || uncmp-d.lastPoint >= int64(d.spacing)) {
-			var win []byte
-			if !d.needFirstPnt {
-				win = d.inf.dict.window(d.opts.WindowSize)
-			}
-			addCheckpoint(d.ix, bitPos, uncmp, win)
-			d.needFirstPnt = false
-			d.lastPoint = uncmp
-		}
+		d.cp.block(d.inf.br.bitPos, d.decodedPos, d.window)
 		err := d.inf.nextBlock()
 		if errors.Is(err, io.EOF) {
 			d.finished = true
@@ -272,14 +243,9 @@ func (d *indexedDecoder) pump() error {
 // gzip member, if any.
 func (d *indexedDecoder) finishMember() error {
 	if d.opts.raw {
-		d.finished = true
-		if d.wantIndex {
-			d.ix.UncompressedSize = d.decodedPos
-		}
-		return nil
+		return d.finish()
 	}
-	endBit := d.inf.br.bitPos
-	footerOff := (endBit + 7) / 8
+	footerOff := (d.inf.br.bitPos + 7) / 8
 	if d.size >= 0 && footerOff+8 > d.size {
 		return io.ErrUnexpectedEOF
 	}
@@ -294,50 +260,32 @@ func (d *indexedDecoder) finishMember() error {
 			return ErrChecksum
 		}
 	}
-	d.partial = false
-	d.verifyCRC = d.crcOpt
+	// Later members start at their header, so their CRC is checkable even
+	// when this decoder began mid-member.
+	d.verifyCRC = d.opts.VerifyCRC
 	d.memberCrc, d.memberSize = 0, 0
-	next := footerOff + 8
 	if !d.multistream {
-		d.finished = true
-		if d.wantIndex {
-			d.ix.UncompressedSize = d.decodedPos
-		}
-		return nil
+		return d.finish()
 	}
-	hdr, deflateOff, err := parseMemberHeader(d.ra, d.size, next)
+	_, deflateOff, err := parseMemberHeader(d.ra, d.size, footerOff+8)
 	if errors.Is(err, io.EOF) {
-		d.finished = true
-		if d.wantIndex {
-			d.ix.UncompressedSize = d.decodedPos
-		}
-		return nil
+		return d.finish()
 	}
 	if err != nil {
 		return err
 	}
-	_ = hdr
-	ws := d.opts.WindowSize
-	d.memberUncmp = d.decodedPos
-	if d.wantIndex && d.memberUncmp-d.lastPoint >= int64(d.spacing) {
-		// Member-boundary checkpoint: windowless, at the first deflate block.
-		addCheckpoint(d.ix, deflateOff*8, d.memberUncmp, nil)
-		d.lastPoint = d.memberUncmp
-		d.needFirstPnt = false
-	}
-	inf, err := newInflater(d.ra, d.size, deflateOff*8, nil, ws, func(b []byte) error {
-		d.pending = append(d.pending, b...)
-		d.decodedPos += int64(len(b))
-		if d.verifyCRC {
-			d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, b)
-			d.memberSize += uint32(len(b))
-		}
-		return nil
-	})
+	d.cp.member(deflateOff*8, d.decodedPos)
+	inf, err := newInflater(d.ra, d.size, deflateOff*8, nil, d.opts.WindowSize, d.sink)
 	if err != nil {
 		return err
 	}
 	d.inf = inf
+	return nil
+}
+
+func (d *indexedDecoder) finish() error {
+	d.finished = true
+	d.cp.finish(d.decodedPos)
 	return nil
 }
 
@@ -434,7 +382,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts options) (*Index, error) {
 		return nil, err
 	}
 	ix := opts.emptyIndex(size)
-	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, ix, true)
+	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, newCheckpointer(ix, opts.IndexSpacing, nil))
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +666,7 @@ func (z *Reader) openDecoderAt(off int64) (*indexedDecoder, error) {
 	}
 	opts := z.opts
 	opts.Multistream = z.multistream
-	d, err := newIndexedDecoderAt(z.ra, z.raSize, pointBitPos(pt), pt.Window, opts, nil, false, pt.Window == nil)
+	d, err := newIndexedDecoder(z.ra, z.raSize, pointBitPos(pt), pt.Window, opts, nil)
 	if err != nil {
 		return nil, err
 	}

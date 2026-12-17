@@ -150,13 +150,20 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 			return nil
 		}
 	}
-	if opts.KeepIndex && !opts.raw {
-		// Checkpoint capture needs block boundaries, which the sequential
-		// flate path does not expose.
+	if opts.KeepIndex || opts.LiveCheckpoints != nil {
+		// Checkpoints need block boundaries, which the flate path does not
+		// expose, and random access to read member trailers.
 		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
-			if hdr, deflateOff, err := parseMemberHeader(ra, size, 0); err == nil {
+			var hdr Header
+			var deflateOff int64
+			var err error
+			if !opts.raw {
+				hdr, deflateOff, err = parseMemberHeader(ra, size, 0)
+			}
+			if err == nil {
 				ix := opts.captureIndex(size)
-				if d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, ix, true); err == nil {
+				cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints)
+				if d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, cp); err == nil {
 					z.use(d, hdr, ix)
 					return nil
 				}
