@@ -139,9 +139,9 @@ func (z *Reader) resetSequential(r io.Reader) error {
 		opts:         opts,
 	}
 	if rr, ok := r.(flateReader); ok {
-		z.r = rr
+		z.r = newPushbackReader(rr)
 	} else {
-		z.r = bufio.NewReader(r)
+		z.r = newPushbackReader(bufio.NewReader(r))
 	}
 	// Parallel pipeline may be used when the input supports random access.
 	if z.opts.Workers != 1 {
@@ -332,7 +332,12 @@ func (z *Reader) readHeader() (hdr Header, err error) {
 
 	z.digest = 0
 	if z.decompressor == nil {
-		z.decompressor = flate.NewReader(z.r)
+		pb, ok := z.r.(*pushbackReader)
+		if !ok {
+			pb = newPushbackReader(z.r)
+			z.r = pb
+		}
+		z.decompressor = newSeqDecoder(pb)
 	} else if rr, ok := z.decompressor.(flate.Resetter); ok {
 		rr.Reset(z.r, nil)
 	}
