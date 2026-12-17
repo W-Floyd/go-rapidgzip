@@ -265,3 +265,60 @@ func TestReadAtAcrossManyCheckpoints(t *testing.T) {
 		t.Fatalf("tail read: n=%d err=%v", n, err)
 	}
 }
+
+func TestNewReaderAtUnknownSize(t *testing.T) {
+	payload := makePayload(9, 1<<20)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	r, err := NewReaderAt(&raOnly{data: comp}, 0, WithWorkers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("decode mismatch: %v (len %d vs %d)", err, len(got), len(payload))
+	}
+	ix, err := BuildIndex(&raOnly{data: comp}, int64(len(comp)), WithIndexSpacing(32768))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := NewReaderAt(&raOnly{data: comp}, -1, WithIndex(ix), WithWorkers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1000)
+	n, err := r2.ReadAt(buf, 500000)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if n != len(buf) || !bytes.Equal(buf, payload[500000:500000+len(buf)]) {
+		t.Fatalf("ReadAt mismatch n=%d", n)
+	}
+}
+
+func TestNewReaderAtUnknownSizeParallel(t *testing.T) {
+	payload := makePayload(9, 1<<20)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	for _, workers := range []int{2, 4} {
+		r, err := NewReaderAt(&raOnly{data: comp}, 0, WithWorkers(workers), WithChunkSize(64<<10))
+		if err != nil {
+			t.Fatalf("workers=%d: %v", workers, err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("workers=%d decode mismatch: %v (len %d vs %d)", workers, err, len(got), len(payload))
+		}
+	}
+}
+
+type raOnly struct{ data []byte }
+
+func (r *raOnly) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}

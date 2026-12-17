@@ -19,10 +19,10 @@ import (
 // truncated header.
 func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, error) {
 	var hdr Header
-	if off == size {
+	if size >= 0 && off == size {
 		return hdr, off, io.EOF
 	}
-	if off > size {
+	if size >= 0 && off > size {
 		return hdr, off, io.ErrUnexpectedEOF
 	}
 	var buf [10]byte
@@ -46,7 +46,7 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 	pos := off + 10
 	digest := crc32.ChecksumIEEE(buf[:10])
 	readExact := func(n int) ([]byte, error) {
-		if n < 0 || pos+int64(n) > size {
+		if n < 0 || (size >= 0 && pos+int64(n) > size) {
 			return nil, io.ErrUnexpectedEOF
 		}
 		b := make([]byte, n)
@@ -61,7 +61,7 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 		var out []byte
 		for {
 			var b [1]byte
-			if pos >= size {
+			if size >= 0 && pos >= size {
 				return "", io.ErrUnexpectedEOF
 			}
 			if _, err := ra.ReadAt(b[:], pos); err != nil {
@@ -121,7 +121,7 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 	}
 	if flg&flagHdrCrc != 0 {
 		var b [2]byte
-		if pos+2 > size {
+		if size >= 0 && pos+2 > size {
 			return hdr, off, io.ErrUnexpectedEOF
 		}
 		if _, err := ra.ReadAt(b[:], pos); err != nil {
@@ -289,7 +289,7 @@ func (d *indexedDecoder) pump() error {
 func (d *indexedDecoder) finishMember() error {
 	endBit := d.inf.br.bitPos
 	footerOff := (endBit + 7) / 8
-	if footerOff+8 > d.size {
+	if d.size >= 0 && footerOff+8 > d.size {
 		return io.ErrUnexpectedEOF
 	}
 	var foot [8]byte
@@ -439,7 +439,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 	}
 	_ = hdr
 	ix := &Index{
-		CompressedSize:   size,
+		CompressedSize:   max(size, 0),
 		UncompressedSize: 0,
 		Spacing:          spacing,
 		WindowSize:       ws,
@@ -509,6 +509,43 @@ func sizeOfReader(r io.Reader) int64 {
 	return end
 }
 
+// readerSize resolves the compressed size of ra: the declared size when
+// positive, otherwise the seeker end offset when ra is seekable, otherwise
+// the size found by probing until ReadAt reports EOF (-1 if unknown).
+func readerSize(ra io.ReaderAt, declared int64) int64 {
+	if declared > 0 {
+		return declared
+	}
+	if s, ok := ra.(io.Seeker); ok {
+		if cur, err := s.Seek(0, io.SeekCurrent); err == nil {
+			if end, err := s.Seek(0, io.SeekEnd); err == nil {
+				if _, err := s.Seek(cur, io.SeekStart); err == nil && end >= 0 {
+					return end
+				}
+			}
+		}
+	}
+	const step = 256 << 10
+	buf := make([]byte, step)
+	var off int64
+	for {
+		n, err := ra.ReadAt(buf, off)
+		off += int64(n)
+		if n < len(buf) {
+			if err == nil || err == io.EOF {
+				return off
+			}
+			return -1
+		}
+		if err != nil {
+			if err == io.EOF {
+				return off
+			}
+			return -1
+		}
+	}
+}
+
 // NewReaderAt opens a gzip reader over a random-access source, enabling Seek,
 // ReadAt, and indexed decoding.
 func NewReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
@@ -517,6 +554,9 @@ func NewReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
 		if o != nil {
 			o(&cfg)
 		}
+	}
+	if size <= 0 {
+		size = readerSize(ra, size)
 	}
 	z := &Reader{opts: cfg}
 	z.ra = ra
