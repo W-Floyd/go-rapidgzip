@@ -318,7 +318,12 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 // bit offset. maxBits bounds the scan distance.
 func findCandidate(ra io.ReaderAt, size, absBit, maxBits int64) (int64, bool) {
 	end := size * 8
-	if maxBits > 0 && absBit+maxBits < end {
+	if size < 0 {
+		end = absBit + maxBits
+		if maxBits <= 0 {
+			end = 1<<62 - 1
+		}
+	} else if maxBits > 0 && absBit+maxBits < end {
 		end = absBit + maxBits
 	}
 	const winBytes = 4096
@@ -328,7 +333,7 @@ func findCandidate(ra io.ReaderAt, size, absBit, maxBits int64) (int64, bool) {
 	for bit := absBit; bit < end; {
 		byteStart := bit >> 3
 		nRead := winBytes + lookahead
-		if int64(nRead) > size-byteStart {
+		if size >= 0 && int64(nRead) > size-byteStart {
 			nRead = int(size - byteStart)
 		}
 		if nRead <= 0 {

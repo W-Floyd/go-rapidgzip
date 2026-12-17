@@ -107,7 +107,6 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		histMax = maxMatchOffset
 	}
 	workers := opts.Workers
-	avail := end - deflateOff
 	var bgzfBlocks []bgzfBlock
 	bgzfMode := false
 	if _, _, _, ok := isBGZFHeader(ra, end, base); ok {
@@ -127,11 +126,14 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 	if step < 32<<10 {
 		step = 32 << 10
 	}
-	if half := avail / int64(max(2*workers, 2)); half < step {
-		step = half
-	}
-	if step < 16<<10 {
-		step = 16 << 10
+	if end >= 0 {
+		avail := end - deflateOff
+		if half := avail / int64(max(2*workers, 2)); half < step {
+			step = half
+		}
+		if step < 16<<10 {
+			step = 16 << 10
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &parDecoder{
@@ -253,11 +255,11 @@ func (d *parDecoder) scheduleAhead() {
 	for d.nextSched <= limit {
 		g := d.nextSched
 		pStart := d.gridBit(g)
-		if pStart >= d.size*8 {
+		if d.size >= 0 && pStart >= d.size*8 {
 			break
 		}
 		pNext := d.gridBit(g + 1)
-		if pNext > d.size*8 {
+		if d.size >= 0 && pNext > d.size*8 {
 			pNext = d.size * 8
 		}
 		t := &parTask{
@@ -337,7 +339,7 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 			ch = decodeSegment(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, d.maxOut, d.keepIndex)
 		} else {
 			stopBit := d.gridBit(g + 1)
-			if stopBit > d.size*8 {
+			if d.size >= 0 && stopBit > d.size*8 {
 				stopBit = d.size * 8
 			}
 			ch = decodeSegment(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex)
@@ -464,7 +466,7 @@ func (d *parDecoder) finishIndex() {
 
 func (d *parDecoder) finishMember() error {
 	footerOff := (d.curBit + 7) / 8
-	if footerOff+8 > d.size {
+	if d.size >= 0 && footerOff+8 > d.size {
 		return io.ErrUnexpectedEOF
 	}
 	var foot [8]byte
@@ -610,7 +612,7 @@ func (d *parDecoder) next() ([]byte, error) {
 				if !usable {
 					t.cancelled.Store(true)
 					stopBit := d.gridBit(d.curGrid + 1)
-					if stopBit > d.size*8 {
+					if d.size >= 0 && stopBit > d.size*8 {
 						stopBit = d.size * 8
 					}
 					nt := &parTask{
@@ -640,6 +642,7 @@ type parallelReader struct {
 	dec     *parDecoder
 	hdr     Header
 	ms      bool
+	stream  *streamDecoder
 	pending []byte
 	err     error
 	closed  bool
@@ -707,7 +710,9 @@ func (p *parallelReader) Close() error {
 		return nil
 	}
 	p.closed = true
-	if p.dec != nil {
+	if p.stream != nil {
+		p.stream.stop()
+	} else if p.dec != nil {
 		p.dec.stop()
 	}
 	return nil

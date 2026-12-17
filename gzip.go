@@ -174,6 +174,35 @@ func (z *Reader) resetSequential(r io.Reader) error {
 			}
 		}
 	}
+	// Non-seekable inputs with multiple workers use bounded read-ahead
+	// parallel speculative decoding.
+	if z.opts.Workers != 1 {
+		var ix *Index
+		if z.opts.KeepIndex {
+			ws := z.opts.WindowSize
+			if ws <= 0 {
+				ws = maxMatchOffset
+			}
+			spacing := z.opts.IndexSpacing
+			if spacing <= 0 {
+				spacing = 1 << 20
+			}
+			ix = &Index{
+				CompressedSize: -1,
+				Spacing:        spacing,
+				WindowSize:     ws,
+				SparseWindows:  z.opts.SparseWindows,
+			}
+		}
+		if sd, hdr, err := newStreamDecoder(r, z.opts, ix); err == nil {
+			z.parallel = &parallelReader{dec: sd.dec, hdr: hdr, ms: z.opts.Multistream, stream: sd}
+			if ix != nil {
+				z.index = ix
+			}
+			z.Header = hdr
+			return nil
+		}
+	}
 	z.Header, z.err = z.readHeader()
 	if z.err == nil && z.opts.KeepIndex {
 		if ra, ok := r.(io.ReaderAt); ok {
@@ -400,6 +429,9 @@ func (z *Reader) Close() error {
 	}
 	return z.decompressor.Close()
 }
+
+// usesParallel reports whether the active decode path is parallel.
+func (z *Reader) usesParallel() bool { return z.parallel != nil }
 
 func (z *Reader) stopParallel() {
 	if z.parallel != nil {
