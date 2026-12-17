@@ -40,3 +40,47 @@ func TestOutHintForAutoUsesChunkSize(t *testing.T) {
 		t.Fatalf("explicit hint = %d", got)
 	}
 }
+
+func TestOutBufPoolRetainsPipelineWorkingSet(t *testing.T) {
+	// Drain any existing pooled buffers to start from a clean slate.
+	outFree.mu.Lock()
+	outFree.list = nil
+	outFree.bytes = 0
+	outFree.mu.Unlock()
+	t.Cleanup(func() {
+		outFree.mu.Lock()
+		outFree.list = nil
+		outFree.bytes = 0
+		outFree.mu.Unlock()
+	})
+
+	const size = 4 << 20
+	const count = 50
+	ptrs := make([]*byte, count)
+	for i := 0; i < count; i++ {
+		b := make([]byte, 0, size)
+		ptrs[i] = &b[:1][0]
+		putOutBuf(b)
+	}
+	outFree.mu.Lock()
+	retained := len(outFree.list)
+	outFree.mu.Unlock()
+	if retained != count {
+		t.Fatalf("pool retained %d/%d buffers within %d MiB budget", retained, count, maxOutFreeBytes>>20)
+	}
+	seen := make(map[*byte]bool, count)
+	for i := 0; i < count; i++ {
+		b := getOutBuf(size)
+		if cap(b) < size {
+			t.Fatalf("getOutBuf returned capacity %d", cap(b))
+		}
+		if !seen[&b[:1][0]] {
+			seen[&b[:1][0]] = true
+		}
+	}
+	for _, p := range ptrs {
+		if !seen[p] {
+			t.Fatalf("pooled buffer %p was not reused", p)
+		}
+	}
+}

@@ -29,9 +29,12 @@ var outFree struct {
 	bytes int
 }
 
+// The pool is process-global; limits are sized for a full pipeline working
+// set (up to ~16 workers x 4 MiB output x lookahead) so steady-state decoding
+// reuses buffers instead of re-allocating them on every GC cycle.
 const (
-	maxOutFreeEntries = 64
-	maxOutFreeBytes   = 192 << 20
+	maxOutFreeEntries = 128
+	maxOutFreeBytes   = 512 << 20
 )
 
 // getOutBuf returns a zero-length byte buffer with capacity at least n,
