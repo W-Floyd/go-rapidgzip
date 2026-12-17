@@ -188,7 +188,7 @@ func (z *Reader) resetSequential(r io.Reader) error {
 				spacing = 1 << 20
 			}
 			ix = &Index{
-				CompressedSize: -1,
+				CompressedSize: 0,
 				Spacing:        spacing,
 				WindowSize:     ws,
 				SparseWindows:  z.opts.SparseWindows,
