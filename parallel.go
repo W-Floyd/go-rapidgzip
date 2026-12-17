@@ -1,0 +1,584 @@
+package gzip
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"sync"
+	"sync/atomic"
+)
+
+// parTask is one unit of speculative work: locate a deflate block start near
+// the given compressed grid line and decode until the block boundary after
+// the next grid line (or a final block).
+type parTask struct {
+	grid        int
+	gen         int64
+	done        chan struct{}
+	exact       bool  // start is exact (member deflate start)
+	startBit    int64 // exact start bit when exact is set
+	searchBit   int64 // grid line to begin candidate search (inclusive)
+	searchLimit int64 // grid line to end candidate search (exclusive)
+	stopBit     int64 // decode until block boundary >= stopBit
+	cancelled   atomic.Bool
+	ch          *chunk
+}
+
+// parDecoder orchestrates speculative parallel deflate decoding for a gzip
+// stream accessed via io.ReaderAt. Workers decode chunks independently using
+// marker symbols; next() resolves them in stream order.
+type parDecoder struct {
+	ra   io.ReaderAt
+	size int64 // absolute end offset (exclusive)
+	opts Options
+
+	workers   int
+	compStep  int64 // compressed grid spacing in bytes
+	maxOut    int
+	verifyCRC bool
+	ms        bool
+	spacing   int64
+	ws        int
+	histMax   int
+	readAhead int
+
+	keepIndex bool
+	ix        *Index
+	lastPoint int64
+	needFirst bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	chCh   chan *parTask
+	closed bool
+
+	started      bool
+	finished     bool
+	fatal        error
+	inMember     bool
+	curHeader    Header
+	onHeader     func(Header)
+	deflateBit   int64
+	memberStart  int64 // absolute uncompressed offset of current member
+	curBit       int64
+	curUnc       int64
+	hist         []byte
+	memberCrc    uint32
+	memberSize   uint32
+	curGrid      int
+	nextSched    int
+	gen          int64
+	pendingTasks map[int]*parTask
+}
+
+func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {
+	defOpts := DefaultOptions()
+	if opts.Workers <= 0 {
+		opts.Workers = defOpts.Workers
+	}
+	if opts.ChunkSize <= 0 {
+		opts.ChunkSize = defOpts.ChunkSize
+	}
+	if opts.MaxChunkRatio <= 0 {
+		opts.MaxChunkRatio = defOpts.MaxChunkRatio
+	}
+	if opts.WindowSize <= 0 {
+		opts.WindowSize = defOpts.WindowSize
+	}
+	if opts.IndexSpacing <= 0 {
+		opts.IndexSpacing = defOpts.IndexSpacing
+	}
+	if opts.ReadAhead <= 0 {
+		opts.ReadAhead = max(2*opts.Workers, 2)
+	}
+	hdr, deflateOff, err := parseMemberHeader(ra, end, base)
+	if err != nil {
+		return nil, Header{}, err
+	}
+	ws := opts.WindowSize
+	histMax := ws
+	if histMax < maxMatchOffset {
+		histMax = maxMatchOffset
+	}
+	workers := opts.Workers
+	avail := end - deflateOff
+	step := int64(opts.ChunkSize)
+	if step < 32<<10 {
+		step = 32 << 10
+	}
+	if half := avail / int64(max(2*workers, 2)); half < step {
+		step = half
+	}
+	if step < 16<<10 {
+		step = 16 << 10
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &parDecoder{
+		ra:           ra,
+		size:         end,
+		opts:         opts,
+		workers:      workers,
+		compStep:     step,
+		maxOut:       parMaxOut(opts),
+		verifyCRC:    opts.VerifyCRC,
+		ms:           opts.Multistream,
+		spacing:      int64(opts.IndexSpacing),
+		ws:           ws,
+		histMax:      histMax,
+		readAhead:    opts.ReadAhead,
+		keepIndex:    opts.KeepIndex && ix != nil,
+		ix:           ix,
+		ctx:          ctx,
+		cancel:       cancel,
+		chCh:         make(chan *parTask, max(64, 4*workers)),
+		lastPoint:    -1,
+		needFirst:    true,
+		inMember:     true,
+		curHeader:    hdr,
+		deflateBit:   deflateOff * 8,
+		memberStart:  0,
+		curBit:       deflateOff * 8,
+		curUnc:       0,
+		pendingTasks: make(map[int]*parTask),
+	}
+	d.wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go d.worker()
+	}
+	return d, hdr, nil
+}
+
+// parMaxOut is the per-chunk decode cap. A single deflate block can decode
+// far more than MaxChunkRatio*ChunkSize at high compression ratios (a
+// 65 KiB BestSpeed block can expand to several MiB), so the cap never drops
+// below a safe floor while still guarding against decompression bombs.
+func parMaxOut(opts Options) int {
+	capOut := opts.MaxChunkRatio * opts.ChunkSize
+	if capOut < 64<<20 {
+		capOut = 64 << 20
+	}
+	return capOut
+}
+
+func (d *parDecoder) worker() {
+	defer d.wg.Done()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case t := <-d.chCh:
+			if t == nil {
+				return
+			}
+			if !t.cancelled.Load() {
+				d.runTask(t)
+			}
+			close(t.done)
+		}
+	}
+}
+
+func (d *parDecoder) runTask(t *parTask) {
+	start := t.startBit
+	if !t.exact {
+		var ok bool
+		start, ok = findCandidate(d.ra, d.size, t.searchBit, t.searchLimit-t.searchBit)
+		if !ok || start >= t.searchLimit || t.cancelled.Load() {
+			return
+		}
+	}
+	if t.cancelled.Load() {
+		return
+	}
+	t.ch = decodeSegment(d.ra, d.size, start, t.stopBit, d.maxOut, d.keepIndex)
+}
+
+func (d *parDecoder) stop() {
+	if d.closed {
+		return
+	}
+	d.closed = true
+	d.cancel()
+	d.wg.Wait()
+}
+
+func (d *parDecoder) gridBit(g int) int64 {
+	return d.deflateBit + int64(g)*d.compStep*8
+}
+
+func (d *parDecoder) gridIndex(bit int64) int {
+	if bit <= d.deflateBit {
+		return 0
+	}
+	g := int((bit - d.deflateBit) / (d.compStep * 8))
+	if g < 0 {
+		return 0
+	}
+	return g
+}
+
+func (d *parDecoder) scheduleAhead() {
+	if d.closed {
+		return
+	}
+	lookahead := d.workers + d.readAhead + 1
+	limit := d.curGrid + lookahead
+	for d.nextSched <= limit {
+		g := d.nextSched
+		pStart := d.gridBit(g)
+		if pStart >= d.size*8 {
+			break
+		}
+		pNext := d.gridBit(g + 1)
+		if pNext > d.size*8 {
+			pNext = d.size * 8
+		}
+		t := &parTask{
+			grid:        g,
+			gen:         d.gen,
+			done:        make(chan struct{}),
+			stopBit:     pNext,
+			searchBit:   pStart,
+			searchLimit: pNext,
+		}
+		if g == 0 {
+			t.exact = true
+			t.startBit = d.deflateBit
+		}
+		d.pendingTasks[g] = t
+		select {
+		case d.chCh <- t:
+		case <-d.ctx.Done():
+			close(t.done)
+			return
+		}
+		d.nextSched++
+	}
+}
+
+// acquireChunk returns a chunk whose startBit == d.curBit, using a completed
+// speculative task when one lines up, or a synchronous decode otherwise.
+func (d *parDecoder) acquireChunk() (*chunk, error) {
+	g := d.curGrid
+	t := d.pendingTasks[g]
+	var ch *chunk
+	if t != nil {
+		<-t.done
+		delete(d.pendingTasks, g)
+		// A speculative chunk is usable only when it started at the exact
+		// confirmed bit position and decoded cleanly. Otherwise (false-
+		// positive candidate or speculative error such as a bogus stored
+		// block tripping the bomb guard), fall back to a synchronous decode.
+		if t.ch != nil && t.ch.startBit == d.curBit && t.ch.err == nil {
+			ch = t.ch
+		}
+	}
+	if ch == nil {
+		stopBit := d.gridBit(g + 1)
+		if stopBit > d.size*8 {
+			stopBit = d.size * 8
+		}
+		ch = decodeSegment(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex)
+		if ch.err != nil {
+			return nil, ch.err
+		}
+	}
+	return ch, nil
+}
+
+func (d *parDecoder) cancelSkipped() {
+	for g, t := range d.pendingTasks {
+		if g < d.curGrid {
+			t.cancelled.Store(true)
+			delete(d.pendingTasks, g)
+		}
+	}
+}
+
+func (d *parDecoder) updateHist(out []byte) {
+	need := len(d.hist) + len(out)
+	if need <= d.histMax && need <= cap(d.hist) {
+		d.hist = append(d.hist, out...)
+		return
+	}
+	keep := need
+	if keep > d.histMax {
+		keep = d.histMax
+	}
+	nh := make([]byte, 0, max(d.histMax, 64<<10))
+	if len(out) >= keep {
+		nh = append(nh, out[len(out)-keep:]...)
+	} else {
+		fromHist := keep - len(out)
+		start := len(d.hist) - fromHist
+		if start < 0 {
+			start = 0
+		}
+		nh = append(nh, d.hist[start:]...)
+		nh = append(nh, out...)
+	}
+	d.hist = nh
+}
+
+// windowAt returns the last up to ws decoded bytes preceding the point
+// outPrefix bytes into chunkOut, combining the prior history and the chunk
+// prefix.
+func (d *parDecoder) windowAt(chunkOut []byte, outPrefix int) []byte {
+	ws := d.ws
+	if outPrefix >= ws {
+		return chunkOut[outPrefix-ws : outPrefix]
+	}
+	need := ws - outPrefix
+	var prior []byte
+	if need >= len(d.hist) {
+		prior = d.hist
+	} else {
+		prior = d.hist[len(d.hist)-need:]
+	}
+	w := make([]byte, 0, len(prior)+outPrefix)
+	w = append(w, prior...)
+	w = append(w, chunkOut[:outPrefix]...)
+	return w
+}
+
+func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
+	var out []byte
+	if ch.markers.hasMarkers() {
+		var err error
+		out, err = ch.markers.applyWindow(d.hist, nil)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		out = make([]byte, len(ch.markers.data))
+		for i, v := range ch.markers.data {
+			if v >= 256 {
+				return nil, fmt.Errorf("%w: invalid symbol %d", ErrCorrupt, v)
+			}
+			out[i] = byte(v)
+		}
+	}
+	releaseMarkerBuffer(ch.markers)
+	if d.keepIndex && d.ix != nil {
+		for _, mk := range ch.marks {
+			absUnc := d.curUnc + int64(mk.out)
+			if d.needFirst || absUnc-d.lastPoint >= d.spacing {
+				var win []byte
+				if !d.needFirst {
+					win = d.windowAt(out, mk.out)
+				}
+				addCheckpoint(d.ix, mk.bitPos, absUnc, win)
+				d.needFirst = false
+				d.lastPoint = absUnc
+			}
+		}
+	}
+	if d.verifyCRC {
+		d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, out)
+		d.memberSize += uint32(len(out))
+	}
+	d.updateHist(out)
+	d.curBit = ch.endBit
+	d.curUnc += int64(len(out))
+	return out, nil
+}
+
+func (d *parDecoder) finishIndex() {
+	if d.keepIndex && d.ix != nil {
+		d.ix.UncompressedSize = d.curUnc
+	}
+}
+
+func (d *parDecoder) finishMember() error {
+	footerOff := (d.curBit + 7) / 8
+	if footerOff+8 > d.size {
+		return io.ErrUnexpectedEOF
+	}
+	var foot [8]byte
+	if _, err := d.ra.ReadAt(foot[:], footerOff); err != nil {
+		return io.ErrUnexpectedEOF
+	}
+	if d.verifyCRC {
+		crc := le.Uint32(foot[0:4])
+		isz := le.Uint32(foot[4:8])
+		if crc != d.memberCrc || isz != d.memberSize {
+			return ErrChecksum
+		}
+	}
+	memberEnd := d.curUnc
+	d.memberCrc, d.memberSize = 0, 0
+	nextOff := footerOff + 8
+	if !d.ms {
+		d.finished = true
+		d.finishIndex()
+		return nil
+	}
+	hdr, deflateOff, err := parseMemberHeader(d.ra, d.size, nextOff)
+	if errors.Is(err, io.EOF) {
+		d.finished = true
+		d.finishIndex()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, t := range d.pendingTasks {
+		t.cancelled.Store(true)
+	}
+	d.pendingTasks = make(map[int]*parTask)
+	d.gen++
+	d.memberStart = memberEnd
+	d.curHeader = hdr
+	if d.onHeader != nil {
+		d.onHeader(hdr)
+	}
+	d.deflateBit = deflateOff * 8
+	d.curBit = d.deflateBit
+	d.curUnc = d.memberStart
+	d.hist = nil
+	if d.keepIndex && d.ix != nil && d.memberStart-d.lastPoint >= d.spacing {
+		addCheckpoint(d.ix, d.deflateBit, d.memberStart, nil)
+		d.lastPoint = d.memberStart
+		d.needFirst = false
+	}
+	d.curGrid = 0
+	d.nextSched = 0
+	return nil
+}
+
+// next returns the next chunk of resolved uncompressed bytes, or io.EOF at
+// the end of the (multi-member) stream.
+func (d *parDecoder) next() ([]byte, error) {
+	for {
+		if d.fatal != nil {
+			return nil, d.fatal
+		}
+		if d.finished {
+			return nil, io.EOF
+		}
+		d.scheduleAhead()
+		ch, err := d.acquireChunk()
+		if err != nil {
+			d.fatal = err
+			return nil, err
+		}
+		out, err := d.resolveChunk(ch)
+		if err != nil {
+			d.fatal = err
+			return nil, err
+		}
+		if ch.final {
+			if err := d.finishMember(); err != nil {
+				d.fatal = err
+				return nil, err
+			}
+		} else {
+			d.curGrid = d.gridIndex(d.curBit)
+			d.cancelSkipped()
+			// If the confirmed position moved past the point where the next
+			// grid's speculative search started, replace that task with one
+			// that searches forward from the confirmed boundary.
+			if t := d.pendingTasks[d.curGrid]; t != nil && !t.exact && t.searchBit < d.curBit {
+				// Keep a completed task that already starts exactly at the
+				// confirmed boundary; otherwise replace it with one that
+				// searches forward from curBit.
+				usable := false
+				select {
+				case <-t.done:
+					usable = t.ch != nil && t.ch.startBit == d.curBit && t.ch.err == nil
+				default:
+				}
+				if !usable {
+					t.cancelled.Store(true)
+					stopBit := d.gridBit(d.curGrid + 1)
+					if stopBit > d.size*8 {
+						stopBit = d.size * 8
+					}
+					nt := &parTask{
+						grid:        d.curGrid,
+						gen:         d.gen,
+						done:        make(chan struct{}),
+						stopBit:     stopBit,
+						searchBit:   d.curBit,
+						searchLimit: stopBit,
+					}
+					d.pendingTasks[d.curGrid] = nt
+					select {
+					case d.chCh <- nt:
+					case <-d.ctx.Done():
+					}
+				}
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+}
+
+// parallelReader adapts parDecoder to the Reader interface.
+type parallelReader struct {
+	dec     *parDecoder
+	hdr     Header
+	ms      bool
+	pending []byte
+	err     error
+	closed  bool
+}
+
+func newParallelReader(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parallelReader, error) {
+	dec, hdr, err := newParDecoder(ra, base, end, opts, ix)
+	if err != nil {
+		return nil, err
+	}
+	return &parallelReader{dec: dec, hdr: hdr, ms: opts.Multistream}, nil
+}
+
+func (p *parallelReader) header() Header { return p.hdr }
+
+func (p *parallelReader) setMultistream(v bool) {
+	p.ms = v
+	if p.dec != nil {
+		p.dec.ms = v
+	}
+}
+
+func (p *parallelReader) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		if p.err != nil {
+			return 0, p.err
+		}
+		return 0, nil
+	}
+	for len(p.pending) == 0 {
+		if p.err != nil {
+			return 0, p.err
+		}
+		if p.closed {
+			return 0, io.ErrClosedPipe
+		}
+		data, err := p.dec.next()
+		if err != nil {
+			p.err = err
+			return 0, err
+		}
+		p.pending = data
+	}
+	n := copy(b, p.pending)
+	p.pending = p.pending[n:]
+	return n, nil
+}
+
+func (p *parallelReader) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.dec != nil {
+		p.dec.stop()
+	}
+	return nil
+}

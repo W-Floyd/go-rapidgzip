@@ -1,0 +1,136 @@
+# go-rapidgzip
+
+`go-rapidgzip` is a pure-Go reader for gzip files with **parallel decompression**
+and **indexed random access**. It is a drop-in replacement for
+`compress/gzip`'s `NewReader` and adds a GZIDX v1 index format (compatible
+with `indexed_gzip` / `rapidgzip`) plus concurrent `ReadAt`/`Seek`.
+
+```go
+import gzip "github.com/W-Floyd/go-rapidgzip"
+
+f, _ := os.Open("big.log.gz")
+defer f.Close()
+
+// Sequential decode, parallel by default.
+r, err := gzip.NewReader(f)
+if err != nil { return err }
+defer r.Close()
+_, err = io.Copy(os.Stdout, r)
+```
+
+## Options
+
+`NewReaderWithOptions` (and the index/random-access constructors) accept
+`Option`s:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `WithWorkers(n)` | `GOMAXPROCS` | `1` forces sequential decoding; `0` means `GOMAXPROCS`. |
+| `WithChunkSize(n)` | `1 MiB` | Target decompressed size of each speculative chunk. |
+| `WithMaxChunkRatio(n)` | `20` | Decompression-bomb guard (with a 64 MiB safety floor). |
+| `WithReadAhead(n)` | `2*Workers` | Chunks prefetched ahead of the consumer. |
+| `WithWindowSize(n)` | `32768` | LZ77 window recorded in index checkpoints. |
+| `WithIndexSpacing(n)` | `1 MiB` | Uncompressed spacing of generated checkpoints. |
+| `WithCacheSize(n)` | `64 MiB` | Byte budget of the decoded-chunk LRU cache. |
+| `WithVerifyCRC(v)` | `true` | Verify gzip CRC32/ISIZE. |
+| `WithMultistream(v)` | `true` | Decode concatenated gzip members. |
+| `WithKeepIndex(v)` | `false` | Record confirmed checkpoints; export via `Reader.Index()`. |
+| `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
+
+## Random access
+
+```go
+f, _ := os.Open("big.log.gz")
+st, _ := f.Stat()
+
+// Build an index once (or load an existing .gzidx file).
+ix, err := gzip.BuildIndex(f, st.Size(), gzip.WithIndexSpacing(1<<20))
+if err != nil { return err }
+if err := ix.WriteFile("big.log.gz.gzidx"); err != nil { return err }
+
+// Concurrent random access; the decoded-chunk LRU cache deduplicates decodes.
+r, err := gzip.NewReaderAt(f, st.Size(), gzip.WithIndex(ix))
+if err != nil { return err }
+defer r.Close()
+
+var wg sync.WaitGroup
+for off := int64(0); off < ix.UncompressedSize; off += 4 << 20 {
+    wg.Add(1)
+    go func(off int64) {
+        defer wg.Done()
+        buf := make([]byte, 64<<10)
+        if _, err := r.ReadAt(buf, off); err != nil && err != io.EOF {
+            log.Print(err)
+        }
+        // use buf...
+    }(off)
+}
+wg.Wait()
+```
+
+Index files are GZIDX v1:
+
+```go
+ix, _ := gzip.ReadIndexFile("big.log.gz.gzidx")
+b, _ := ix.Bytes()               // serialize
+_ = ix.Validate(compSize, uncSize)
+```
+
+## Semantics and caveats
+
+- **CRC verification on random access:** `ReadAt`/`Seek` decode only the
+  chunks needed; gzip's member CRC32/ISIZE can only be checked when a whole
+  member is consumed sequentially. Pass `WithVerifyCRC(true)` (default) for
+  sequential `Read`/`WriteTo`; random `ReadAt` returns `ErrChecksum` only if
+  a decoded region reaches a member trailer it can verify.
+- **Multistream:** sequential decoding handles concatenated members by
+  default (`Multistream(true)` / `Reader.Multistream`). Random access indexes
+  the uncompressed stream across members; checkpoints at member boundaries
+  carry no window.
+- **Non-seekable input:** `NewReader`/`NewReaderWithOptions` parallelize only
+  when the source implements `io.ReaderAt` (e.g. `*os.File`, `bytes.Reader`).
+  For generic streaming readers the sequential path is used; `Seek`/`ReadAt`
+  return `ErrNotSeekable`.
+- **`BuildIndexReader`:** builds an index from a non-seekable stream in a
+  single pass; the reader is consumed to EOF.
+- **Errors:** `ErrHeader`, `ErrChecksum` (stdlib-compatible), plus
+  `ErrCorrupt`, `ErrIndexCorrupt`, `ErrUnsupportedIndexVersion`,
+  `ErrIndexMismatch`, `ErrNoIndex`, `ErrNotSeekable`, `ErrTooLarge`,
+  `ErrInvalidOptions`. Use `errors.Is`.
+- **Decompression bombs:** parallel chunk decoding is bounded by
+  `MaxChunkRatio*ChunkSize` with a 64 MiB floor per chunk; `Read` streams
+  output so sequential decoding is not pre-limited.
+
+## CLI
+
+```sh
+go run ./cmd/rgz index -spacing 65536 -o file.gz.gzidx file.gz
+go run ./cmd/rgz read -i file.gz.gzidx -offset 1048576 -size 4096 file.gz
+go run ./cmd/rgz info file.gz
+go run ./cmd/rgz bench -p 4 file.gz
+go run ./cmd/rgz decode -p 4 -o out.bin file.gz
+```
+
+## Benchmarks
+
+Run `go test -bench . -benchmem` on an Apple M4 Max with an 8 MiB mixed
+payload:
+
+| benchmark | throughput | allocs |
+| --- | --- | --- |
+| sequential decode | ~434 MB/s | ~1.4k / op |
+| parallel decode (default `GOMAXPROCS`) | ~284 MB/s* | ~1.6k / op |
+| indexed `ReadAt` (64 KiB reads) | ~1.2 GB/s | 1 alloc / op |
+
+\* Go's default compressor emits very large single deflate blocks for this
+synthetic payload, limiting splittable parallelism; inputs with more frequent
+block boundaries (64 KiB flushes, typical log/BGZF-style streams) scale to
+~594 MB/s at 4 workers.
+
+## License and attribution
+
+The sequential decode path and gzip framing follow the Go standard library's
+`compress/gzip` and `compress/flate` design (BSD-3-Clause). The GZIDX v1
+index format and parallel seek algorithm are modeled after `indexed_gzip`
+(zlib license) and `rapidgzip` (MIT); this repository contains an independent
+implementation guided by their specifications.

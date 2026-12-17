@@ -1,0 +1,319 @@
+package gzip
+
+import (
+	"bytes"
+	stdgzip "compress/gzip"
+	"errors"
+	"io"
+	"testing"
+)
+
+type blockBoundary struct {
+	bitPos int64
+	unc    int64
+}
+
+// listBlockBoundaries decodes a deflate stream and returns every block start
+// bit position together with its uncompressed offset.
+func listBlockBoundaries(t *testing.T, def []byte) []blockBoundary {
+	t.Helper()
+	var out bytes.Buffer
+	inf, err := newInflater(bytes.NewReader(def), int64(len(def)), 0, nil, maxMatchOffset, func(b []byte) error {
+		out.Write(b)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bs []blockBoundary
+	unc := int64(0)
+	for {
+		bs = append(bs, blockBoundary{bitPos: inf.br.bitPos, unc: unc})
+		if err := inf.nextBlock(); err != nil {
+			if err == io.EOF {
+				break
+			}
+			t.Fatal(err)
+		}
+		unc = int64(out.Len())
+		if inf.final {
+			break
+		}
+	}
+	return bs
+}
+
+func TestFinderFindsBlockHeaders(t *testing.T) {
+	payload := makePayload(7, 400000)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	def := comp[10 : len(comp)-8]
+	bs := listBlockBoundaries(t, def)
+	dyn := 0
+	for _, b := range bs {
+		if b.bitPos >= int64(len(def))*8 {
+			continue
+		}
+		typ := uint32((def[b.bitPos/8]>>uint(b.bitPos%8))&7) >> 1
+		if typ == 1 {
+			continue
+		}
+		if typ == 2 {
+			dyn++
+		}
+		if !checkDeflateHeader(def, int(b.bitPos)) {
+			t.Fatalf("block at bit %d type %d not detected", b.bitPos, typ)
+		}
+	}
+	if dyn < 2 {
+		t.Fatalf("expected dynamic blocks, got %d", dyn)
+	}
+}
+
+func TestFinderRejectsRandom(t *testing.T) {
+	rnd := make([]byte, 1024)
+	for i := range rnd {
+		rnd[i] = byte(i*73 + 11)
+	}
+	hits := 0
+	for pos := 0; pos+64 < len(rnd)*8; pos++ {
+		if checkDeflateHeader(rnd, pos) {
+			hits++
+		}
+	}
+	if hits > 3 {
+		t.Fatalf("too many false positives: %d", hits)
+	}
+}
+
+func TestMarkerDecodeAndWindow(t *testing.T) {
+	for _, level := range []int{stdgzip.DefaultCompression, stdgzip.BestSpeed, stdgzip.NoCompression} {
+		payload := makePayload(11, 600000)
+		comp := gz(t, payload, level)
+		def := comp[10 : len(comp)-8]
+		bs := listBlockBoundaries(t, def)
+		for _, b := range bs[1:] {
+			if b.bitPos >= int64(len(def))*8 {
+				continue
+			}
+			// Decode a single block from this boundary in marker mode.
+			ch := decodeSegment(bytes.NewReader(def), int64(len(def)), b.bitPos, b.bitPos+1, 0, false)
+			if ch.err != nil {
+				t.Fatalf("level %d bit %d: decode: %v", level, b.bitPos, ch.err)
+			}
+			var win []byte
+			start := int(b.unc)
+			if start > maxMatchOffset {
+				win = payload[start-maxMatchOffset : start]
+			} else {
+				win = payload[:start]
+			}
+			got, err := ch.markers.applyWindow(win, nil)
+			if err != nil {
+				t.Fatalf("level %d bit %d: applyWindow: %v", level, b.bitPos, err)
+			}
+			// Compare against the payload bytes from this block onward, up
+			// to the amount decoded.
+			endBlock := len(bs)
+			for i, bb := range bs {
+				if bb.bitPos == b.bitPos {
+					_ = i
+					endBlock = i
+					break
+				}
+			}
+			var wantEnd int
+			if endBlock+1 < len(bs) {
+				wantEnd = int(bs[endBlock+1].unc)
+			} else {
+				wantEnd = len(payload)
+			}
+			want := payload[start:wantEnd]
+			if !bytes.Equal(got, want) {
+				t.Fatalf("level %d bit %d: mismatch got %d want %d", level, b.bitPos, len(got), len(want))
+			}
+		}
+	}
+}
+
+func readWithWorkers(t *testing.T, comp []byte, workers int, opts ...Option) ([]byte, error) {
+	t.Helper()
+	all := append([]Option{WithWorkers(workers)}, opts...)
+	z, err := NewReaderWithOptions(bytes.NewReader(comp), all...)
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	return io.ReadAll(z)
+}
+
+func TestParallelEquivalence(t *testing.T) {
+	payload := makePayload(3, 3_000_000)
+	for _, level := range []int{stdgzip.DefaultCompression, stdgzip.BestSpeed, stdgzip.NoCompression} {
+		comp := gz(t, payload, level)
+		want, err := readWithWorkers(t, comp, 1)
+		if err != nil {
+			t.Fatalf("level %d workers 1: %v", level, err)
+		}
+		if !bytes.Equal(want, payload) {
+			t.Fatalf("level %d sequential mismatch", level)
+		}
+		for _, workers := range []int{2, 3, 4, 8} {
+			got, err := readWithWorkers(t, comp, workers, WithChunkSize(256<<10))
+			if err != nil {
+				t.Fatalf("level %d workers %d: %v", level, workers, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("level %d workers %d: mismatch got %d want %d", level, workers, len(got), len(want))
+			}
+		}
+	}
+}
+
+func TestParallelMultistream(t *testing.T) {
+	var comp []byte
+	var payload []byte
+	for i := 0; i < 4; i++ {
+		p := makePayload(int64(20+i), 500_000)
+		payload = append(payload, p...)
+		comp = append(comp, gz(t, p, stdgzip.DefaultCompression)...)
+	}
+	got, err := readWithWorkers(t, comp, 4, WithChunkSize(256<<10))
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("mismatch got %d want %d", len(got), len(payload))
+	}
+	// With multistream disabled, only the first member is returned.
+	only, err := readWithWorkers(t, comp, 4, WithMultistream(false), WithChunkSize(256<<10))
+	if err != nil {
+		t.Fatalf("read ms=false: %v", err)
+	}
+	if !bytes.Equal(only, payload[:500_000]) {
+		t.Fatalf("ms=false mismatch got %d", len(only))
+	}
+}
+
+func TestParallelCorruptChecksum(t *testing.T) {
+	payload := makePayload(5, 800_000)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	bad := append([]byte(nil), comp...)
+	bad[len(bad)-8] ^= 0xff
+	_, err := readWithWorkers(t, bad, 4, WithChunkSize(256<<10))
+	if !errors.Is(err, ErrChecksum) {
+		t.Fatalf("want ErrChecksum, got %v", err)
+	}
+}
+
+func TestParallelKeepIndexParity(t *testing.T) {
+	payload := makePayload(9, 2_000_000)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	// Reference index from sequential indexed decoder.
+	ref, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), WithIndexSpacing(65536))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithIndexSpacing(65536), WithKeepIndex(true), WithChunkSize(256<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	if _, err := io.ReadAll(z); err != nil {
+		t.Fatal(err)
+	}
+	got, err := z.Index()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Points) != len(ref.Points) {
+		t.Fatalf("points got %d want %d", len(got.Points), len(ref.Points))
+	}
+	for i := range got.Points {
+		a, b := got.Points[i], ref.Points[i]
+		if a.CmpOffset != b.CmpOffset || a.UncmpOffset != b.UncmpOffset || a.Bits != b.Bits || !bytes.Equal(a.Window, b.Window) {
+			t.Fatalf("point %d: got %+v want %+v", i, a, b)
+		}
+	}
+}
+
+func TestParallelEdgeSizes(t *testing.T) {
+	sizes := []int{0, 1, 31, 32, 1023, 32767, 32768, 32769, 200000}
+	for _, n := range sizes {
+		payload := makePayload(int64(100+n), n)
+		comp := gz(t, payload, stdgzip.DefaultCompression)
+		for _, workers := range []int{1, 2, 4} {
+			got, err := readWithWorkers(t, comp, workers)
+			if err != nil {
+				t.Fatalf("size %d workers %d: %v", n, workers, err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("size %d workers %d: got %d want %d", n, workers, len(got), len(payload))
+			}
+		}
+	}
+}
+
+func TestParallelReadChunkingAndWriteTo(t *testing.T) {
+	payload := makePayload(77, 1_200_000)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	z, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithChunkSize(128<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	var out bytes.Buffer
+	for {
+		var b [17]byte
+		n, err := z.Read(b[:])
+		out.Write(b[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(out.Bytes(), payload) {
+		t.Fatal("byte-read mismatch")
+	}
+	// WriteTo path
+	z2, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithChunkSize(128<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z2.Close()
+	var out2 bytes.Buffer
+	if _, err := z2.WriteTo(&out2); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out2.Bytes(), payload) {
+		t.Fatal("WriteTo mismatch")
+	}
+}
+
+func TestParallelResetAndClose(t *testing.T) {
+	p1 := makePayload(1, 400_000)
+	p2 := makePayload(2, 600_000)
+	c1 := gz(t, p1, stdgzip.DefaultCompression)
+	c2 := gz(t, p2, stdgzip.DefaultCompression)
+	z, err := NewReaderWithOptions(bytes.NewReader(c1), WithWorkers(4), WithChunkSize(128<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Reset(bytes.NewReader(c2)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, p2) {
+		t.Fatal("reset mismatch")
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

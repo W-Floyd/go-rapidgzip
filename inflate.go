@@ -1,0 +1,733 @@
+package gzip
+
+// Portions of this file are adapted from the Go standard library's
+// compress/flate package (inflate.go, dict_decoder.go):
+//
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+import (
+	"compress/flate"
+	"io"
+	"math/bits"
+)
+
+const (
+	maxCodeLen        = 16
+	maxNumLit         = 286
+	maxNumDist        = 30
+	numCodes          = 19
+	maxMatchOffset    = 1 << 15
+	huffmanChunkBits  = 9
+	huffmanNumChunks  = 1 << huffmanChunkBits
+	huffmanCountMask  = 15
+	huffmanValueShift = 4
+)
+
+var codeOrder = [...]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+
+// huffmanDecoder is a lookup-table based Huffman decoder.
+type huffmanDecoder struct {
+	min      int
+	chunks   [huffmanNumChunks]uint32
+	links    [][]uint32
+	linkMask uint32
+}
+
+func (h *huffmanDecoder) init(lengths []int) bool {
+	if h.min != 0 {
+		*h = huffmanDecoder{}
+	}
+	var count [maxCodeLen]int
+	var min, max int
+	for _, n := range lengths {
+		if n == 0 {
+			continue
+		}
+		if min == 0 || n < min {
+			min = n
+		}
+		if n > max {
+			max = n
+		}
+		count[n]++
+	}
+	if max == 0 {
+		return true
+	}
+	code := 0
+	var nextcode [maxCodeLen]int
+	for i := min; i <= max; i++ {
+		code <<= 1
+		nextcode[i] = code
+		code += count[i]
+	}
+	if code != 1<<uint(max) && !(code == 1 && max == 1) {
+		return false
+	}
+	h.min = min
+	if max > huffmanChunkBits {
+		numLinks := 1 << (uint(max) - huffmanChunkBits)
+		h.linkMask = uint32(numLinks - 1)
+		link := nextcode[huffmanChunkBits+1] >> 1
+		h.links = make([][]uint32, huffmanNumChunks-link)
+		for j := uint(link); j < huffmanNumChunks; j++ {
+			reverse := int(bits.Reverse16(uint16(j)))
+			reverse >>= uint(16 - huffmanChunkBits)
+			off := j - uint(link)
+			h.chunks[reverse] = uint32(off<<huffmanValueShift | (huffmanChunkBits + 1))
+			h.links[off] = make([]uint32, numLinks)
+		}
+	}
+	for i, n := range lengths {
+		if n == 0 {
+			continue
+		}
+		code := nextcode[n]
+		nextcode[n]++
+		chunk := uint32(i<<huffmanValueShift | n)
+		reverse := int(bits.Reverse16(uint16(code)))
+		reverse >>= uint(16 - n)
+		if n <= huffmanChunkBits {
+			for off := reverse; off < len(h.chunks); off += 1 << uint(n) {
+				h.chunks[off] = chunk
+			}
+		} else {
+			j := reverse & (huffmanNumChunks - 1)
+			value := h.chunks[j] >> huffmanValueShift
+			linktab := h.links[value]
+			reverse >>= huffmanChunkBits
+			for off := reverse; off < len(linktab); off += 1 << uint(n-huffmanChunkBits) {
+				linktab[off] = chunk
+			}
+		}
+	}
+	return true
+}
+
+var fixedHuffmanDecoder huffmanDecoder
+
+func init() {
+	var bits [288]int
+	for i := 0; i < 144; i++ {
+		bits[i] = 8
+	}
+	for i := 144; i < 256; i++ {
+		bits[i] = 9
+	}
+	for i := 256; i < 280; i++ {
+		bits[i] = 7
+	}
+	for i := 280; i < 288; i++ {
+		bits[i] = 8
+	}
+	fixedHuffmanDecoder.init(bits[:])
+}
+
+// bitReader reads deflate bit streams from an io.ReaderAt starting at an
+// arbitrary absolute bit position. Bit position tracks the next unread bit;
+// bits are consumed LSB-first as required by RFC 1951.
+type bitReader struct {
+	src     io.ReaderAt
+	size    int64
+	buf     []byte
+	bufOff  int64
+	bufLen  int
+	b       uint32
+	nb      uint
+	bitPos  int64 // absolute bit position of the low bit in b
+	nextSrc int64 // next whole source byte to load into b
+}
+
+func newBitReader(src io.ReaderAt, size int64, bitPos int64) *bitReader {
+	return &bitReader{src: src, size: size, bitPos: bitPos}
+}
+
+func (br *bitReader) byteAt(off int64) (byte, error) {
+	if off < br.bufOff || off >= br.bufOff+int64(br.bufLen) {
+		if off < 0 || (br.size >= 0 && off >= br.size) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		if br.buf == nil {
+			br.buf = make([]byte, 64<<10)
+		}
+		n, err := br.src.ReadAt(br.buf, off)
+		if n == 0 {
+			if err == io.EOF {
+				return 0, io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				return 0, err
+			}
+			return 0, io.ErrUnexpectedEOF
+		}
+		br.bufOff = off
+		br.bufLen = n
+	}
+	return br.buf[off-br.bufOff], nil
+}
+
+// init positions the reader at absolute bit position p and primes the bit
+// accumulator with the bits remaining in the starting byte.
+func (br *bitReader) init(p int64) error {
+	br.b = 0
+	br.nb = 0
+	br.bitPos = p
+	byteIdx := p >> 3
+	shift := uint(p & 7)
+	c, err := br.byteAt(byteIdx)
+	if err != nil {
+		return err
+	}
+	br.b = uint32(c) >> shift
+	br.nb = 8 - shift
+	br.nextSrc = byteIdx + 1
+	return nil
+}
+
+func (br *bitReader) moreBits() error {
+	c, err := br.byteAt(br.nextSrc)
+	if err != nil {
+		return err
+	}
+	br.nextSrc++
+	br.b |= uint32(c) << br.nb
+	br.nb += 8
+	return nil
+}
+
+// consume drops n bits from the accumulator.
+func (br *bitReader) consume(n uint) {
+	br.b >>= n
+	br.nb -= n
+	br.bitPos += int64(n)
+}
+
+func (br *bitReader) readBits(n uint) (uint32, error) {
+	for br.nb < n {
+		if err := br.moreBits(); err != nil {
+			return 0, err
+		}
+	}
+	v := br.b & (1<<n - 1)
+	br.consume(n)
+	return v, nil
+}
+
+func (br *bitReader) alignToByte() {
+	if r := uint(br.bitPos & 7); r != 0 {
+		br.consume(8 - r)
+	}
+}
+
+func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
+	n := uint(h.min)
+	nb, b := br.nb, br.b
+	for {
+		for nb < n {
+			c, err := br.byteAt(br.nextSrc)
+			if err != nil {
+				br.b = b
+				br.nb = nb
+				return 0, err
+			}
+			br.nextSrc++
+			b |= uint32(c) << (nb & 31)
+			nb += 8
+		}
+		chunk := h.chunks[b&(huffmanNumChunks-1)]
+		n = uint(chunk & huffmanCountMask)
+		if n > huffmanChunkBits {
+			chunk = h.links[chunk>>huffmanValueShift][(b>>huffmanChunkBits)&h.linkMask]
+			n = uint(chunk & huffmanCountMask)
+		}
+		if n <= nb {
+			if n == 0 {
+				br.b = b
+				br.nb = nb
+				return 0, flate.CorruptInputError(br.nextSrc)
+			}
+			br.b = b >> (n & 31)
+			br.nb = nb - n
+			br.bitPos += int64(n)
+			return int(chunk >> huffmanValueShift), nil
+		}
+	}
+}
+
+// dictDecoder is the LZ77 circular sliding dictionary (size 32768).
+type dictDecoder struct {
+	hist  []byte
+	wrPos int
+	rdPos int
+	full  bool
+}
+
+func (dd *dictDecoder) init(size int, dict []byte) {
+	if cap(dd.hist) < size {
+		dd.hist = make([]byte, size)
+	}
+	dd.hist = dd.hist[:size]
+	dd.wrPos, dd.rdPos, dd.full = 0, 0, false
+	if len(dict) > len(dd.hist) {
+		dict = dict[len(dict)-len(dd.hist):]
+	}
+	dd.wrPos = copy(dd.hist, dict)
+	if dd.wrPos == len(dd.hist) {
+		dd.wrPos = 0
+		dd.full = true
+	}
+	dd.rdPos = dd.wrPos
+}
+
+func (dd *dictDecoder) histSize() int {
+	if dd.full {
+		return len(dd.hist)
+	}
+	return dd.wrPos
+}
+
+func (dd *dictDecoder) availWrite() int { return len(dd.hist) - dd.wrPos }
+
+func (dd *dictDecoder) writeByte(c byte) {
+	dd.hist[dd.wrPos] = c
+	dd.wrPos++
+}
+
+func (dd *dictDecoder) writeCopy(dist, length int) int {
+	dstBase := dd.wrPos
+	dstPos := dstBase
+	srcPos := dstPos - dist
+	endPos := min(dstPos+length, len(dd.hist))
+	if srcPos < 0 {
+		srcPos += len(dd.hist)
+		dstPos += copy(dd.hist[dstPos:endPos], dd.hist[srcPos:])
+		srcPos = 0
+	}
+	for dstPos < endPos {
+		dstPos += copy(dd.hist[dstPos:endPos], dd.hist[srcPos:dstPos])
+	}
+	dd.wrPos = dstPos
+	return dstPos - dstBase
+}
+
+func (dd *dictDecoder) tryWriteCopy(dist, length int) int {
+	dstPos := dd.wrPos
+	endPos := dstPos + length
+	if dstPos < dist || endPos > len(dd.hist) {
+		return 0
+	}
+	dstBase := dstPos
+	srcPos := dstPos - dist
+	for dstPos < endPos {
+		dstPos += copy(dd.hist[dstPos:endPos], dd.hist[srcPos:dstPos])
+	}
+	dd.wrPos = dstPos
+	return dstPos - dstBase
+}
+
+func (dd *dictDecoder) readFlush() []byte {
+	toRead := dd.hist[dd.rdPos:dd.wrPos]
+	dd.rdPos = dd.wrPos
+	if dd.wrPos == len(dd.hist) {
+		dd.wrPos, dd.rdPos = 0, 0
+		dd.full = true
+	}
+	return toRead
+}
+
+// window returns the last min(decoded, windowSize) bytes in chronological
+// order. It must be called when there is no pending unread output.
+func (dd *dictDecoder) window(windowSize int) []byte {
+	if !dd.full && dd.wrPos == 0 {
+		return nil
+	}
+	if dd.wrPos == 0 {
+		// After a flush at the wrap point the ring is linear: oldest..newest
+		// occupy hist[rdPos?]. When full and wrPos==rdPos==0, oldest is 0.
+		w := make([]byte, windowSize)
+		copy(w, dd.hist[len(dd.hist)-windowSize:])
+		return w
+	}
+	if !dd.full {
+		n := min(dd.wrPos, windowSize)
+		w := make([]byte, n)
+		copy(w, dd.hist[dd.wrPos-n:dd.wrPos])
+		return w
+	}
+	w := make([]byte, windowSize)
+	n := copy(w, dd.hist[dd.wrPos:])
+	copy(w[n:], dd.hist[:dd.wrPos])
+	return w
+}
+
+// inflater decodes raw deflate blocks from a bitReader.
+type symbolRecorder interface {
+	literal(byte)
+	copyMatch(dist, length int)
+}
+
+type inflater struct {
+	br       *bitReader
+	rec      symbolRecorder
+	h1, h2   huffmanDecoder
+	litBits  [maxNumLit + maxNumDist]int
+	codeBits [numCodes]int
+	dict     dictDecoder
+	final    bool
+	sink     func([]byte) error // receives emitted bytes (may be nil)
+	emitted  int64              // bytes handed to sink
+	err      error
+
+	// Marker output mode (parallel speculative chunks). When marker != nil
+	// the dictionary is bypassed and symbols are written into marker.data.
+	marker *markerBuffer
+	maxOut int
+}
+
+func newInflater(src io.ReaderAt, size int64, bitPos int64, dict []byte, windowSize int, sink func([]byte) error) (*inflater, error) {
+	inf := &inflater{
+		br:   newBitReader(src, size, bitPos),
+		sink: sink,
+	}
+	inf.dict.init(windowSize, dict)
+	if err := inf.br.init(bitPos); err != nil {
+		return nil, err
+	}
+	return inf, nil
+}
+
+func (f *inflater) flush() error {
+	buf := f.dict.readFlush()
+	if len(buf) == 0 || f.sink == nil {
+		return nil
+	}
+	f.emitted += int64(len(buf))
+	return f.sink(buf)
+}
+
+// uncompressedOffset returns the unprotected uncompressed offset of the byte
+// after the last decoded byte (including pending, unflushed output).
+func (f *inflater) uncompressedOffset() int64 {
+	// Pending bytes are hist[rdPos:wrPos] when not wrapped; after a wrap
+	// readFlush resets to 0,0. Since we flush immediately at block ends,
+	// pending is typically zero here. Use emitted + pending size.
+	pending := f.dict.wrPos - f.dict.rdPos
+	if pending < 0 {
+		pending += len(f.dict.hist)
+	}
+	return f.emitted + int64(pending)
+}
+
+func (f *inflater) nextBlock() error {
+	if f.final {
+		return io.EOF
+	}
+	for f.br.nb < 3 {
+		if err := f.br.moreBits(); err != nil {
+			return err
+		}
+	}
+	f.final = f.br.b&1 == 1
+	f.br.consume(1)
+	typ := f.br.b & 3
+	f.br.consume(2)
+	switch typ {
+	case 0:
+		return f.dataBlock()
+	case 1:
+		f.h1 = fixedHuffmanDecoder
+		return f.huffmanBlock(nil)
+	case 2:
+		if err := f.readHuffman(); err != nil {
+			return err
+		}
+		return f.huffmanBlock(&f.h2)
+	default:
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+}
+
+func (f *inflater) readHuffman() error {
+	for f.br.nb < 14 {
+		if err := f.br.moreBits(); err != nil {
+			return err
+		}
+	}
+	nlit := int(f.br.b&0x1F) + 257
+	if nlit > maxNumLit {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	f.br.consume(5)
+	ndist := int(f.br.b&0x1F) + 1
+	if ndist > maxNumDist {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	f.br.consume(5)
+	nclen := int(f.br.b&0xF) + 4
+	if nclen > numCodes {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	f.br.consume(4)
+
+	for i := 0; i < nclen; i++ {
+		for f.br.nb < 3 {
+			if err := f.br.moreBits(); err != nil {
+				return err
+			}
+		}
+		f.codeBits[codeOrder[i]] = int(f.br.b & 0x7)
+		f.br.consume(3)
+	}
+	for i := nclen; i < len(codeOrder); i++ {
+		f.codeBits[codeOrder[i]] = 0
+	}
+	if !f.h1.init(f.codeBits[:]) {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+
+	for i, n := 0, nlit+ndist; i < n; {
+		x, err := f.br.huffSym(&f.h1)
+		if err != nil {
+			return err
+		}
+		if x < 16 {
+			f.litBits[i] = x
+			i++
+			continue
+		}
+		var rep int
+		var nb uint
+		var b int
+		switch x {
+		default:
+			return flate.CorruptInputError(f.br.nextSrc)
+		case 16:
+			rep = 3
+			nb = 2
+			if i == 0 {
+				return flate.CorruptInputError(f.br.nextSrc)
+			}
+			b = f.litBits[i-1]
+		case 17:
+			rep = 3
+			nb = 3
+			b = 0
+		case 18:
+			rep = 11
+			nb = 7
+			b = 0
+		}
+		for f.br.nb < nb {
+			if err := f.br.moreBits(); err != nil {
+				return err
+			}
+		}
+		rep += int(f.br.b & uint32(1<<nb-1))
+		f.br.consume(nb)
+		if i+rep > n {
+			return flate.CorruptInputError(f.br.nextSrc)
+		}
+		for j := 0; j < rep; j++ {
+			f.litBits[i] = b
+			i++
+		}
+	}
+	if !f.h1.init(f.litBits[0:nlit]) || !f.h2.init(f.litBits[nlit:nlit+ndist]) {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	if f.h1.min < f.litBits[256] {
+		f.h1.min = f.litBits[256]
+	}
+	return nil
+}
+
+// huffmanBlock decodes one fixed or dynamic Huffman block. hd is nil for
+// fixed distance codes.
+func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
+	top := &f.h1
+	for {
+		v, err := f.br.huffSym(top)
+		if err != nil {
+			return err
+		}
+		var length int
+		var n uint
+		switch {
+		case v < 256:
+			if f.marker != nil {
+				f.marker.writeLiteral(byte(v))
+				if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+					return ErrTooLarge
+				}
+			} else {
+				if f.rec != nil {
+					f.rec.literal(byte(v))
+				}
+				f.dict.writeByte(byte(v))
+				if f.dict.availWrite() == 0 {
+					if err := f.flush(); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		case v == 256:
+			return f.flush()
+		case v < 265:
+			length = v - (257 - 3)
+			n = 0
+		case v < 269:
+			length = v*2 - (265*2 - 11)
+			n = 1
+		case v < 273:
+			length = v*4 - (269*4 - 19)
+			n = 2
+		case v < 277:
+			length = v*8 - (273*8 - 35)
+			n = 3
+		case v < 281:
+			length = v*16 - (277*16 - 67)
+			n = 4
+		case v < 285:
+			length = v*32 - (281*32 - 131)
+			n = 5
+		case v < maxNumLit:
+			length = 258
+			n = 0
+		default:
+			return flate.CorruptInputError(f.br.nextSrc)
+		}
+		if n > 0 {
+			extra, err := f.br.readBits(n)
+			if err != nil {
+				return err
+			}
+			length += int(extra)
+		}
+		var dist int
+		if hd == nil {
+			// Fixed distance codes are encoded as 5-bit reversed codes.
+			for f.br.nb < 5 {
+				if err := f.br.moreBits(); err != nil {
+					return err
+				}
+			}
+			dist = int(bits.Reverse8(uint8(f.br.b&0x1F) << 3))
+			f.br.consume(5)
+		} else {
+			if dist, err = f.br.huffSym(hd); err != nil {
+				return err
+			}
+		}
+		switch {
+		case dist < 4:
+			dist++
+		case dist < maxNumDist:
+			nb := uint(dist-2) >> 1
+			extra := (dist & 1) << nb
+			extraBits, err := f.br.readBits(nb)
+			if err != nil {
+				return err
+			}
+			extra |= int(extraBits)
+			dist = 1<<(nb+1) + 1 + extra
+		default:
+			return flate.CorruptInputError(f.br.nextSrc)
+		}
+		if f.marker != nil {
+			if err := f.marker.copyMatch(dist, length); err != nil {
+				return err
+			}
+			if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+				return ErrTooLarge
+			}
+			continue
+		}
+		if dist > f.dict.histSize() {
+			return flate.CorruptInputError(f.br.nextSrc)
+		}
+		if f.rec != nil {
+			f.rec.copyMatch(dist, length)
+		}
+		lengthLeft := length
+		for lengthLeft > 0 {
+			cnt := f.dict.tryWriteCopy(dist, lengthLeft)
+			if cnt == 0 {
+				cnt = f.dict.writeCopy(dist, lengthLeft)
+			}
+			if cnt == 0 {
+				// Output buffer full.
+				if err := f.flush(); err != nil {
+					return err
+				}
+				continue
+			}
+			lengthLeft -= cnt
+			if f.dict.availWrite() == 0 {
+				if err := f.flush(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (f *inflater) dataBlock() error {
+	f.br.alignToByte()
+	ln, err := f.br.readBits(16)
+	if err != nil {
+		return err
+	}
+	nln, err := f.br.readBits(16)
+	if err != nil {
+		return err
+	}
+	n := int(ln)
+	if uint16(nln) != uint16(^n) {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	remaining := n
+	if f.marker != nil {
+		for remaining > 0 {
+			b, err := f.br.readBits(8)
+			if err != nil {
+				return err
+			}
+			f.marker.writeLiteral(byte(b))
+			remaining--
+		}
+		if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+			return ErrTooLarge
+		}
+		return nil
+	}
+	for remaining > 0 {
+		space := f.dict.availWrite()
+		if space == 0 {
+			if err := f.flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		take := min(space, remaining)
+		for i := 0; i < take; i++ {
+			b, err := f.br.readBits(8)
+			if err != nil {
+				return err
+			}
+			if f.rec != nil {
+				f.rec.literal(byte(b))
+			}
+			f.dict.hist[f.dict.wrPos] = byte(b)
+			f.dict.wrPos++
+		}
+		remaining -= take
+		if f.dict.availWrite() == 0 {
+			if err := f.flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return f.flush()
+}

@@ -1,0 +1,80 @@
+package gzip
+
+import (
+	"compress/flate"
+	"runtime"
+)
+
+// Compression-level constants copied from compress/flate, matching
+// compress/gzip, so callers need not import flate.
+const (
+	NoCompression      = flate.NoCompression
+	BestSpeed          = flate.BestSpeed
+	BestCompression    = flate.BestCompression
+	DefaultCompression = flate.DefaultCompression
+	HuffmanOnly        = flate.HuffmanOnly
+)
+
+// Options configures a Reader, index build, or random-access decode.
+type Options struct {
+	// Workers is the number of parallel decompression goroutines. 0 selects
+	// runtime.GOMAXPROCS(0); 1 forces the sequential path.
+	Workers int
+	// ChunkSize is the target number of decompressed bytes decoded per
+	// speculative chunk. Default 1 MiB.
+	ChunkSize int
+	// MaxChunkRatio bounds decompressed chunk size as a multiple of ChunkSize
+	// to guard against decompression bombs. Default 20.
+	MaxChunkRatio int
+	// ReadAhead is the maximum number of chunks prefetched ahead of the
+	// consumer. Default 2*Workers (minimum 2).
+	ReadAhead int
+	// WindowSize is the LZ77 window in bytes. Must be 32768; larger values
+	// are accepted for format compatibility but deflate cannot need more.
+	WindowSize int
+	// IndexSpacing is the uncompressed distance between generated index
+	// checkpoints. Default 1 MiB.
+	IndexSpacing int
+	// CacheSize is the maximum number of bytes kept in the random-access
+	// decoded-chunk cache. Default 64 MiB.
+	CacheSize int
+	// VerifyCRC controls gzip CRC32/ISIZE verification. Default true.
+	VerifyCRC bool
+	// Multistream enables concatenated gzip member support. Default true.
+	Multistream bool
+	// Index is an optional preloaded index attached at open.
+	Index *Index
+	// KeepIndex records confirmed checkpoints while decoding so they can be
+	// exported with Reader.Index.
+	KeepIndex bool
+}
+
+// DefaultOptions returns the options used by NewReader.
+func DefaultOptions() Options {
+	return Options{
+		Workers:       runtime.GOMAXPROCS(0),
+		ChunkSize:     1 << 20,
+		MaxChunkRatio: 20,
+		ReadAhead:     0,
+		WindowSize:    1 << 15,
+		IndexSpacing:  1 << 20,
+		CacheSize:     64 << 20,
+		VerifyCRC:     true,
+		Multistream:   true,
+	}
+}
+
+// Option is a functional option for Reader/Index construction.
+type Option func(*Options)
+
+func WithWorkers(n int) Option       { return func(o *Options) { o.Workers = n } }
+func WithChunkSize(n int) Option     { return func(o *Options) { o.ChunkSize = n } }
+func WithMaxChunkRatio(n int) Option { return func(o *Options) { o.MaxChunkRatio = n } }
+func WithReadAhead(n int) Option     { return func(o *Options) { o.ReadAhead = n } }
+func WithWindowSize(n int) Option    { return func(o *Options) { o.WindowSize = n } }
+func WithIndexSpacing(n int) Option  { return func(o *Options) { o.IndexSpacing = n } }
+func WithCacheSize(n int) Option     { return func(o *Options) { o.CacheSize = n } }
+func WithVerifyCRC(v bool) Option    { return func(o *Options) { o.VerifyCRC = v } }
+func WithMultistream(v bool) Option  { return func(o *Options) { o.Multistream = v } }
+func WithIndex(ix *Index) Option     { return func(o *Options) { o.Index = ix } }
+func WithKeepIndex(v bool) Option    { return func(o *Options) { o.KeepIndex = v } }
