@@ -642,11 +642,18 @@ func (f *inflater) readHuffman() error {
 // input checks; the fast loops take over while input and output have room.
 func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 	for {
+		var done bool
+		var err error
 		if f.bw != nil {
-			done, err := f.fastBytes(top, hd)
-			if err != nil || done {
-				return err
-			}
+			done, err = f.fastBytes(top, hd)
+		} else {
+			done, err = f.fastDict(top, hd)
+		}
+		if err != nil {
+			return err
+		}
+		if done {
+			return f.flush()
 		}
 		v, err := f.br.huffSym(top)
 		if err != nil {
@@ -742,30 +749,37 @@ func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 			}
 			continue
 		}
-		if dist > f.dict.histSize() {
-			return flate.CorruptInputError(f.br.nextSrc)
+		if err := f.copyDict(dist, length); err != nil {
+			return err
 		}
-		lengthLeft := length
-		for lengthLeft > 0 {
-			cnt := f.dict.tryWriteCopy(dist, lengthLeft)
-			if cnt == 0 {
-				cnt = f.dict.writeCopy(dist, lengthLeft)
+	}
+}
+
+// copyDict copies a match within the dictionary, flushing at the wrap point.
+func (f *inflater) copyDict(dist, length int) error {
+	if dist > f.dict.histSize() {
+		return flate.CorruptInputError(f.br.nextSrc)
+	}
+	for length > 0 {
+		cnt := f.dict.tryWriteCopy(dist, length)
+		if cnt == 0 {
+			cnt = f.dict.writeCopy(dist, length)
+		}
+		if cnt == 0 {
+			// Output buffer full.
+			if err := f.flush(); err != nil {
+				return err
 			}
-			if cnt == 0 {
-				// Output buffer full.
-				if err := f.flush(); err != nil {
-					return err
-				}
-				continue
-			}
-			lengthLeft -= cnt
-			if f.dict.availWrite() == 0 {
-				if err := f.flush(); err != nil {
-					return err
-				}
+			continue
+		}
+		length -= cnt
+		if f.dict.availWrite() == 0 {
+			if err := f.flush(); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 func (f *inflater) dataBlock() error {
@@ -948,6 +962,129 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 	}
 	if err == nil && !done && len(out) > bw.maxOut {
 		err = ErrTooLarge
+	}
+	return done, err
+}
+
+// fastDict is fastBytes for dictionary output: literals and matches that
+// fit before the ring's end are written inline, the rest go through copyDict.
+func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
+	if hd == nil {
+		hd = &fixedDistDecoder
+	}
+	br, dd := f.br, &f.dict
+	buf := br.buf[:br.bufLen]
+	off := int(br.nextSrc - br.bufOff)
+	if off < 0 {
+		return false, nil
+	}
+	b, nb := br.b, br.nb
+	hist := dd.hist
+	wrPos := dd.wrPos
+	for off+8 <= len(buf) {
+		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
+		take := (63 - nb) >> 3
+		off += int(take)
+		nb += take * 8
+
+		e := hl.chunks[b&(huffmanNumChunks-1)]
+		n := uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hl.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hl.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		if n == 0 {
+			err = errCorrupt
+			break
+		}
+		b >>= n
+		nb -= n
+		v := e >> huffmanValueShift
+		if v < 256 {
+			if wrPos >= len(hist) {
+				break // flushed by the checked loop
+			}
+			hist[wrPos] = byte(v)
+			wrPos++
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			n = uint(e & huffmanCountMask)
+			if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 && wrPos < len(hist) {
+				b >>= n
+				nb -= n
+				hist[wrPos] = byte(v)
+				wrPos++
+			}
+			if wrPos == len(hist) {
+				dd.wrPos = wrPos
+				br.b, br.nb = b, nb
+				br.nextSrc = br.bufOff + int64(off)
+				if err = f.flush(); err != nil {
+					break
+				}
+				wrPos = dd.wrPos
+			}
+			continue
+		}
+		if v == 256 {
+			done = true
+			break
+		}
+		v -= 257
+		if v >= uint32(len(lengthTab)) {
+			err = errCorrupt
+			break
+		}
+		lt := lengthTab[v]
+		eb := uint(lt & 0xff)
+		length := int(lt>>8) + int(b&(1<<eb-1))
+		b >>= eb
+		nb -= eb
+
+		e = hd.chunks[b&(huffmanNumChunks-1)]
+		n = uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		ds := e >> huffmanValueShift
+		if n == 0 || ds >= maxNumDist {
+			err = errCorrupt
+			break
+		}
+		b >>= n
+		nb -= n
+		dt := distTab[ds]
+		eb = uint(dt & 0xff)
+		dist := int(dt>>8) + int(b&(1<<eb-1))
+		b >>= eb
+		nb -= eb
+
+		if src, end := wrPos-dist, wrPos+length; src >= 0 && end < len(hist) {
+			if dist >= length {
+				copy(hist[wrPos:end], hist[src:src+length])
+			} else {
+				for filled := copy(hist[wrPos:end], hist[src:wrPos]); filled < length; {
+					filled += copy(hist[wrPos+filled:end], hist[wrPos:wrPos+filled])
+				}
+			}
+			wrPos = end
+			continue
+		}
+		dd.wrPos = wrPos
+		br.b, br.nb = b, nb
+		br.nextSrc = br.bufOff + int64(off)
+		if err = f.copyDict(dist, length); err != nil {
+			break
+		}
+		wrPos = dd.wrPos
+	}
+	br.b = b & (1<<nb - 1)
+	br.nb = nb
+	br.nextSrc = br.bufOff + int64(off)
+	br.bitPos = br.nextSrc*8 - int64(nb)
+	dd.wrPos = wrPos
+	if errors.Is(err, errCorrupt) {
+		err = flate.CorruptInputError(br.nextSrc)
 	}
 	return done, err
 }
