@@ -29,25 +29,25 @@ Run `./scripts/update-benchmarks.sh` to regenerate this section.
 
 | tool | workers | best ms | median ms | best MB/s | median MB/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| rgz decode | 1 | 175.22 | 176.32 | 365.3 | 363.0 |
-| rapidgzip -d | 1 | 146.07 | 146.46 | 438.1 | 437.0 |
-| rgz decode | 2 | 153.14 | 154.86 | 417.9 | 413.3 |
-| rapidgzip -d | 2 | 107.11 | 107.76 | 597.5 | 593.9 |
-| rgz decode | 4 | 108.83 | 110.53 | 588.1 | 579.0 |
-| rapidgzip -d | 4 | 64.37 | 64.64 | 994.2 | 990.0 |
-| rgz decode | 8 | 72.95 | 73.95 | 877.3 | 865.4 |
-| rapidgzip -d | 8 | 49.95 | 50.84 | 1281.2 | 1258.9 |
+| rgz decode | 1 | 176.61 | 177.54 | 362.4 | 360.5 |
+| rapidgzip -d | 1 | 147.31 | 147.34 | 434.4 | 434.4 |
+| rgz decode | 2 | 114.59 | 114.88 | 558.5 | 557.1 |
+| rapidgzip -d | 2 | 108.20 | 108.32 | 591.5 | 590.8 |
+| rgz decode | 4 | 74.52 | 75.56 | 858.8 | 847.0 |
+| rapidgzip -d | 4 | 65.04 | 65.11 | 984.0 | 983.0 |
+| rgz decode | 8 | 57.68 | 61.55 | 1109.6 | 1039.9 |
+| rapidgzip -d | 8 | 50.61 | 50.99 | 1264.7 | 1255.1 |
 
 **In-process library decode** (Go `BenchmarkFixtureFileDecode` vs Python `rapidgzip.RapidgzipFile`):
 
 | library | workers | ns/op (best) | MB/s |
 | --- | ---: | ---: | ---: |
-| go-rapidgzip | 1 | 165386312 | 405.77 |
-| go-rapidgzip | 2 | 149940750 | 447.57 |
-| go-rapidgzip | 4 | 101573736 | 660.69 |
-| go-rapidgzip | 8 | 78681666 | 852.92 |
-| rapidgzip (Python) | 1 | 124704750 | 513.2 |
-| rapidgzip (Python) | 2 | 65346166 | 979.4 |
-| rapidgzip (Python) | 4 | 34831250 | 1837.4 |
-| rapidgzip (Python) | 8 | 23777250 | 2691.6 |
+| go-rapidgzip | 1 | 164713052 | 407.43 |
+| go-rapidgzip | 2 | 105131283 | 638.33 |
+| go-rapidgzip | 4 | 65458703 | 1025.21 |
+| go-rapidgzip | 8 | 45479718 | 1475.58 |
+| rapidgzip (Python) | 1 | 125126208 | 511.5 |
+| rapidgzip (Python) | 2 | 64846291 | 986.9 |
+| rapidgzip (Python) | 4 | 35231125 | 1816.6 |
+| rapidgzip (Python) | 8 | 23885958 | 2679.4 |
 <!-- RAPIDGZIP:END -->

@@ -11,8 +11,8 @@ const (
 	// [markerBase, markerBase+maxMatchOffset).
 	markerBase = maxMatchOffset // 32768
 
-	maxPooledMarkerCap = 4 << 20 // uint16 elements (8 MiB)
-	maxPooledOutCap    = 8 << 20 // bytes
+	maxPooledMarkerCap = 16 << 20 // uint16 elements (32 MiB)
+	maxPooledOutCap    = 8 << 20  // bytes
 )
 
 var (
@@ -46,6 +46,31 @@ func releaseMarkerBuffer(m *markerBuffer) {
 	m.data = m.data[:0]
 	m.hasMarker = false
 	markerPool.Put(m)
+}
+
+// getOutBuf returns a byte buffer of length n from the output pool, reusing
+// pooled capacity when available. The returned slice is owned by the caller
+// until it is returned with putOutBuf.
+func getOutBuf(n int) []byte {
+	if n == 0 {
+		return nil
+	}
+	p := outPool.Get().(*[]byte)
+	b := *p
+	if cap(b) < n {
+		b = make([]byte, n)
+	} else {
+		b = b[:n]
+	}
+	return b
+}
+
+func putOutBuf(b []byte) {
+	if cap(b) == 0 || cap(b) > maxPooledOutCap {
+		return
+	}
+	b = b[:0]
+	outPool.Put(&b)
 }
 
 func (m *markerBuffer) writeLiteral(b byte) {
@@ -107,28 +132,18 @@ func (m *markerBuffer) copyMatch(dist, length int) error {
 	if length == 0 {
 		return nil
 	}
-	// Internal copy: source is [n-dist, n). Handle overlap by copying only
-	// as much as is currently available per step; each step can double.
+	// Internal copy: source is [n-dist, n). Copying only the available
+	// prefix each step lets overlapping matches double in length. No marker
+	// can be introduced here: any marker already in the source was counted
+	// when it was emitted (the dist > n branch sets hasMarker).
 	m.ensureCap(length)
-	srcStart := len(m.data) - dist
-	rem := length
-	for rem > 0 {
-		avail := len(m.data) - srcStart
-		c := rem
-		if c > avail {
-			c = avail
-		}
-		start := len(m.data)
-		m.data = append(m.data, m.data[srcStart:srcStart+c]...)
-		if !m.hasMarker {
-			for _, v := range m.data[start:] {
-				if v >= markerBase {
-					m.hasMarker = true
-					break
-				}
-			}
-		}
-		rem -= c
+	base := len(m.data)
+	srcStart := base - dist
+	m.data = m.data[:base+length]
+	dst := m.data[base:]
+	filled := copy(dst, m.data[srcStart:base])
+	for filled < length {
+		filled += copy(dst[filled:], dst[:filled])
 	}
 	return nil
 }

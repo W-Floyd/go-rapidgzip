@@ -22,8 +22,40 @@ type chunk struct {
 	final       bool  // segment ended at a deflate final block
 	firstStored bool  // first block is a non-final stored block (btype=0)
 	markers     *markerBuffer
+	out         []byte // symbols converted to bytes in the worker when no markers
+	outCRC      uint32 // IEEE CRC32 of out, computed in the worker
 	marks       []blockMark
 	err         error
+}
+
+// finalizeOutput converts a marker-free chunk's symbols to bytes in the worker
+// goroutine, off the serial resolve path. Chunks with window markers are left
+// for resolveChunk, which has the preceding window.
+func (ch *chunk) finalizeOutput() {
+	if ch.err != nil || ch.markers == nil || ch.markers.hasMarkers() || len(ch.markers.data) == 0 {
+		return
+	}
+	data := ch.markers.data
+	out := getOutBuf(len(data))
+	n := len(data)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		out[i] = byte(data[i])
+		out[i+1] = byte(data[i+1])
+		out[i+2] = byte(data[i+2])
+		out[i+3] = byte(data[i+3])
+		out[i+4] = byte(data[i+4])
+		out[i+5] = byte(data[i+5])
+		out[i+6] = byte(data[i+6])
+		out[i+7] = byte(data[i+7])
+	}
+	for ; i < n; i++ {
+		out[i] = byte(data[i])
+	}
+	ch.out = out
+	ch.outCRC = crc32Of(out)
+	releaseMarkerBuffer(ch.markers)
+	ch.markers = nil
 }
 
 // boundedReaderAt restricts reads to offsets below end.

@@ -186,14 +186,33 @@ func (br *bitReader) init(p int64) error {
 }
 
 func (br *bitReader) moreBits() error {
-	c, err := br.byteAt(br.nextSrc)
+	c, err := br.nextByte()
 	if err != nil {
 		return err
 	}
-	br.nextSrc++
 	br.b |= uint32(c) << br.nb
 	br.nb += 8
 	return nil
+}
+
+// nextByte returns the byte at nextSrc and advances it. The common case
+// (nextSrc already buffered) is inlined to avoid a call per input byte.
+func (br *bitReader) nextByte() (byte, error) {
+	off := br.nextSrc - br.bufOff
+	if uint64(off) < uint64(br.bufLen) {
+		br.nextSrc++
+		return br.buf[off], nil
+	}
+	return br.nextByteSlow()
+}
+
+func (br *bitReader) nextByteSlow() (byte, error) {
+	c, err := br.byteAt(br.nextSrc)
+	if err != nil {
+		return 0, err
+	}
+	br.nextSrc++
+	return c, nil
 }
 
 // consume drops n bits from the accumulator.
@@ -225,14 +244,20 @@ func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
 	nb, b := br.nb, br.b
 	for {
 		for nb < n {
-			c, err := br.byteAt(br.nextSrc)
-			if err != nil {
-				br.b = b
-				br.nb = nb
-				return 0, err
+			off := br.nextSrc - br.bufOff
+			if uint64(off) >= uint64(br.bufLen) {
+				c, err := br.nextByteSlow()
+				if err != nil {
+					br.b = b
+					br.nb = nb
+					return 0, err
+				}
+				b |= uint32(c) << (nb & 31)
+				nb += 8
+				continue
 			}
 			br.nextSrc++
-			b |= uint32(c) << (nb & 31)
+			b |= uint32(br.buf[off]) << (nb & 31)
 			nb += 8
 		}
 		chunk := h.chunks[b&(huffmanNumChunks-1)]

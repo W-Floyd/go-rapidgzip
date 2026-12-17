@@ -66,6 +66,7 @@ type parDecoder struct {
 	curBit       int64
 	curUnc       int64
 	hist         []byte
+	prevOut      []byte // last returned output buffer, recycled on the next resolve
 	memberCrc    uint32
 	memberSize   uint32
 	curGrid      int
@@ -216,6 +217,7 @@ func (d *parDecoder) runTask(t *parTask) {
 		return
 	}
 	t.ch = decodeSegment(d.ra, d.size, start, t.stopBit, d.maxOut, d.keepIndex)
+	t.ch.finalizeOutput()
 }
 
 func (d *parDecoder) stop() {
@@ -426,8 +428,15 @@ func (d *parDecoder) windowAt(chunkOut []byte, outPrefix int) []byte {
 }
 
 func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
+	// The slice returned by the previous call is only valid until this one,
+	// so its backing buffer can be recycled now.
+	putOutBuf(d.prevOut)
+	d.prevOut = nil
 	var out []byte
-	if ch.markers.hasMarkers() {
+	if ch.markers == nil {
+		// finalizeOutput already converted and released the buffer.
+		out = ch.out
+	} else if ch.markers.hasMarkers() {
 		if d.bgzf {
 			return nil, fmt.Errorf("%w: BGZF block references previous block", ErrCorrupt)
 		}
@@ -436,6 +445,7 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		releaseMarkerBuffer(ch.markers)
 	} else {
 		out = make([]byte, len(ch.markers.data))
 		for i, v := range ch.markers.data {
@@ -444,8 +454,12 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 			}
 			out[i] = byte(v)
 		}
+		if d.verifyCRC {
+			ch.outCRC = crc32.ChecksumIEEE(out)
+		}
+		releaseMarkerBuffer(ch.markers)
+		ch.markers = nil
 	}
-	releaseMarkerBuffer(ch.markers)
 	if d.keepIndex && d.ix != nil {
 		for _, mk := range ch.marks {
 			absUnc := d.curUnc + int64(mk.out)
@@ -468,12 +482,17 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 		}
 	}
 	if d.verifyCRC {
-		d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, out)
+		chunkCRC := ch.outCRC
+		if ch.markers != nil {
+			chunkCRC = crc32.ChecksumIEEE(out)
+		}
+		d.memberCrc = crc32Combine(d.memberCrc, chunkCRC, int64(len(out)))
 		d.memberSize += uint32(len(out))
 	}
 	d.updateHist(out)
 	d.curBit = ch.endBit
 	d.curUnc += int64(len(out))
+	d.prevOut = out
 	return out, nil
 }
 
