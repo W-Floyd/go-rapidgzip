@@ -116,7 +116,9 @@ go run ./cmd/rgz decode -p 4 -o out.bin file.gz
 Run `./scripts/update-benchmarks.sh` to run the benchmark suite (including
 `compress/gzip` and `compress/flate` baselines) and refresh the generated
 results in [BENCHMARKS.md](BENCHMARKS.md). Set `BENCHTIME` / `COUNT` to adjust
-`-benchtime` / `-count`.
+`-benchtime` / `-count`. Run `./scripts/bench-rapidgzip.sh` to benchmark
+`uvx rapidgzip` on the same fixture and update its section of
+[BENCHMARKS.md](BENCHMARKS.md).
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers on an
 8 MiB mixed payload.

@@ -10,6 +10,31 @@ import (
 	"testing"
 )
 
+// TestWriteBenchFixture writes the benchmark payload compressed with
+// compress/gzip DefaultCompression to $BENCH_FIXTURE_OUT so external tools
+// (rapidgzip) can be benchmarked on identical input. Skipped when unset.
+func TestWriteBenchFixture(t *testing.T) {
+	out := os.Getenv("BENCH_FIXTURE_OUT")
+	if out == "" {
+		t.Skip("BENCH_FIXTURE_OUT not set")
+	}
+	payload := makePayload(1, 8<<20)
+	var buf bytes.Buffer
+	w, err := stdgzip.NewWriterLevel(&buf, stdgzip.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func benchGzip(b *testing.B, data []byte) []byte {
 	var buf bytes.Buffer
 	w, err := stdgzip.NewWriterLevel(&buf, stdgzip.DefaultCompression)
