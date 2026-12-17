@@ -169,6 +169,104 @@ func TestParallelEquivalence(t *testing.T) {
 	}
 }
 
+func gzFlushed(t testing.TB, data []byte, block int) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w, err := stdgzip.NewWriterLevel(&b, stdgzip.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for off := 0; off < len(data); off += block {
+		end := off + block
+		if end > len(data) {
+			end = len(data)
+		}
+		if _, err := w.Write(data[off:end]); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// TestChunkSizingTargetsUncompressed checks that parallel chunks track the
+// requested uncompressed ChunkSize rather than a compressed byte grid, and
+// that every worker count still yields identical output.
+func TestChunkSizingTargetsUncompressed(t *testing.T) {
+	payload := makePayload(42, 6<<20)
+	// Flush every 64 KiB so deflate block granularity does not obscure the
+	// chunk target.
+	comp := gzFlushed(t, payload, 64<<10)
+	for _, cs := range []int{256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20} {
+		for _, workers := range []int{2, 4, 8} {
+			r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers), WithChunkSize(cs))
+			if err != nil {
+				t.Fatalf("cs %d w %d: %v", cs, workers, err)
+			}
+			var got []byte
+			sizes := []int{}
+			for {
+				b, err := r.ReadBuffer()
+				if len(b) > 0 {
+					got = append(got, b...)
+					sizes = append(sizes, len(b))
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					r.Close()
+					t.Fatalf("cs %d w %d: %v", cs, workers, err)
+				}
+			}
+			r.Close()
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("cs %d w %d: mismatch got %d want %d", cs, workers, len(got), len(payload))
+			}
+			if len(sizes) < 2 {
+				t.Fatalf("cs %d w %d: expected multiple chunks, got %v", cs, workers, sizes)
+			}
+			// Interior chunks should track the target uncompressed size
+			// within one block plus grid drift; never the ~3x oversize that
+			// a compressed-byte grid produced.
+			for i := 1; i < len(sizes)-1; i++ {
+				if sizes[i] < cs || sizes[i] > cs+2*64<<10 {
+					t.Fatalf("cs %d w %d: interior chunk %d = %d not near target (sizes %v)", cs, workers, i, sizes[i], sizes)
+				}
+			}
+		}
+	}
+}
+
+// TestParallelVariableRatio decodes a stream whose compressibility changes
+// sharply partway through, so the adaptive grid must re-derive its spacing
+// without corrupting output or looping.
+func TestParallelVariableRatio(t *testing.T) {
+	compressible := makePayload(99, 4<<20)
+	incompressible := make([]byte, 4<<20)
+	rng := uint32(7)
+	for i := range incompressible {
+		rng = rng*1664525 + 1013904223
+		incompressible[i] = byte(rng >> 24)
+	}
+	payload := append(append(append(append([]byte{}, compressible...), incompressible...), compressible...), incompressible...)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	for _, workers := range []int{1, 2, 4, 8} {
+		got, err := readWithWorkers(t, comp, workers, WithChunkSize(1<<20))
+		if err != nil {
+			t.Fatalf("workers %d: %v", workers, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("workers %d: mismatch got %d want %d", workers, len(got), len(payload))
+		}
+	}
+}
+
 // TestChunkUsableStoredCandidate verifies that a speculative chunk found a
 // few bits before the confirmed stored-block boundary (same LEN/NLEN byte)
 // is accepted instead of forcing a synchronous re-decode.

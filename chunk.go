@@ -82,6 +82,7 @@ type decodeScratch struct {
 	bitBuf  []byte
 	marks   []blockMark
 	findBuf []byte
+	outHint int // initial output buffer capacity hint for the next chunk
 }
 
 // boundedReaderAt restricts reads to offsets below end.
@@ -112,12 +113,12 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // maxOut limits the number of decoded bytes (0 disables). When recordMarks
 // is set, block boundary positions/offsets are recorded for index capture.
 func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool) *chunk {
-	return decodeSegmentScratch(ra, size, startBit, stopBit, maxOut, recordMarks, nil)
+	return decodeSegmentScratch(ra, size, startBit, stopBit, 0, maxOut, recordMarks, nil)
 }
 
 // decodeSegmentScratch is decodeSegment with reusable per-worker scratch
 // buffers (may be nil).
-func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool, sc *decodeScratch) *chunk {
+func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, recordMarks bool, sc *decodeScratch) *chunk {
 	ch := getChunk()
 	ch.startBit = startBit
 	ch.spans.spans = ch.spans.spans[:0]
@@ -133,7 +134,11 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, maxOut 
 			ch.firstStored = (uint32(b[0])>>uint(startBit&7))&6 == 0
 		}
 	}
-	bw := &byteWriter{out: getOutBuf(64 << 10)[:0], maxOut: maxOut}
+	hint := 64 << 10
+	if sc != nil && sc.outHint > hint {
+		hint = sc.outHint
+	}
+	bw := &byteWriter{out: getOutBuf(hint)[:0], maxOut: maxOut}
 	defer func() {
 		ch.out = bw.out
 		ch.spans = bw.spans
@@ -162,6 +167,9 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, maxOut 
 		}
 		if inf.final {
 			ch.final = true
+			break
+		}
+		if targetOut > 0 && len(bw.out) >= targetOut {
 			break
 		}
 		if stopBit > 0 && inf.br.bitPos >= stopBit {

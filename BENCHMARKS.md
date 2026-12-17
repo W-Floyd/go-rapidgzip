@@ -80,3 +80,24 @@ Run `./scripts/update-benchmarks.sh` to regenerate this section.
 | BenchmarkKlauspostPGzipDecode | 7636347 | 1098.51 | 4274988 | 38 |
 | BenchmarkRapidgzipSequentialDecode | 17430915 | 481.25 | 6970705 | 327 |
 <!-- KLAUSPOST:END -->
+
+## ChunkSize sweep (adaptive uncompressed target)
+
+Fixture: 1024 MiB `realistic` (`compress/gzip` default level, deflate block flush
+every 64 KiB), in-memory reader, 3 warm repeats, best MB/s. Measured with the
+adaptive compressed grid that targets `ChunkSize` uncompressed bytes per chunk
+(one 64 KiB block granularity of overshoot per chunk).
+
+| ChunkSize | 1 worker | 2 workers | 4 workers | 8 workers |
+| --- | ---: | ---: | ---: | ---: |
+| 256 KiB | 475 | 301 | 593 | 1151 |
+| 512 KiB | 473 | 443 | 866 | 1668 |
+| 1024 KiB | 474 | 596 | 1131 | 2089 |
+| 2048 KiB | 472 | 679 | 1299 | 2292 |
+| 3072 KiB | 468 | 714 | 1387 | 2526 |
+| 4096 KiB | 469 | 740 | 1424 | 2560 |
+
+Smaller chunks make the compressed grid adapt faster (better parallelism at
+2 workers) but increase per-chunk scheduling and buffer overhead, so larger
+`ChunkSize` values win at 4/8 workers. `Workers: 1` stays on the sequential
+path and is unaffected.

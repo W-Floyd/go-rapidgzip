@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -21,7 +22,8 @@ type parTask struct {
 	startBit    int64 // exact start bit when exact is set
 	searchBit   int64 // grid line to begin candidate search (inclusive)
 	searchLimit int64 // grid line to end candidate search (exclusive)
-	stopBit     int64 // decode until block boundary >= stopBit
+	stopBit     int64 // decode until block boundary >= stopBit (0 = none)
+	targetOut   int   // stop at first block boundary with at least this many bytes
 	cancelled   atomic.Bool
 	ch          *chunk
 }
@@ -35,7 +37,11 @@ type parDecoder struct {
 	opts Options
 
 	workers   int
-	compStep  int64 // compressed grid spacing in bytes
+	initStep  int64   // initial compressed grid spacing in bytes
+	compStep  int64   // current compressed grid spacing in bytes
+	gridPos   []int64 // absolute bit position of each grid line
+	ratio     float64 // observed compressed bytes per uncompressed byte
+	ratioInit bool
 	maxOut    int
 	verifyCRC bool
 	ms        bool
@@ -143,7 +149,9 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		size:         end,
 		opts:         opts,
 		workers:      workers,
+		initStep:     step,
 		compStep:     step,
+		gridPos:      []int64{deflateOff * 8},
 		maxOut:       parMaxOut(opts),
 		verifyCRC:    opts.VerifyCRC,
 		ms:           opts.Multistream,
@@ -221,7 +229,11 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if t.cancelled.Load() {
 		return
 	}
-	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, d.maxOut, d.keepIndex, sc)
+	sc.outHint = d.opts.ChunkSize + d.opts.ChunkSize/2 + 64<<10
+	if sc.outHint > d.maxOut {
+		sc.outHint = d.maxOut
+	}
+	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.keepIndex, sc)
 	t.ch.finalizeOutput()
 }
 
@@ -236,19 +248,40 @@ func (d *parDecoder) stop() {
 	d.prevOut = nil
 }
 
+// gridBit returns the compressed bit position of grid line g. Grid lines are
+// recorded when tasks are scheduled so the positions stay fixed while the
+// adaptive step changes between generations. Lines beyond the scheduled ones
+// extrapolate with the current step.
 func (d *parDecoder) gridBit(g int) int64 {
-	return d.deflateBit + int64(g)*d.compStep*8
+	if g < len(d.gridPos) {
+		return d.gridPos[g]
+	}
+	return d.gridPos[len(d.gridPos)-1] + int64(g-(len(d.gridPos)-1))*d.compStep*8
 }
 
+// ensureGrid records grid lines up to index g using the current step.
+func (d *parDecoder) ensureGrid(g int) {
+	for len(d.gridPos) <= g {
+		d.gridPos = append(d.gridPos, d.gridBit(len(d.gridPos)))
+	}
+}
+
+// gridIndex returns the grid line at or before bit.
 func (d *parDecoder) gridIndex(bit int64) int {
-	if bit <= d.deflateBit {
+	if bit <= d.gridPos[0] {
 		return 0
 	}
-	g := int((bit - d.deflateBit) / (d.compStep * 8))
-	if g < 0 {
+	// Grid lines may have been scheduled with older steps, but they remain
+	// strictly increasing so binary search is safe.
+	i := sort.Search(len(d.gridPos), func(i int) bool { return d.gridPos[i] > bit })
+	if i == 0 {
 		return 0
 	}
-	return g
+	if i == len(d.gridPos) {
+		// Beyond the recorded lines: extrapolate with the current step.
+		return len(d.gridPos) - 1 + int((bit-d.gridPos[len(d.gridPos)-1])/(d.compStep*8))
+	}
+	return i - 1
 }
 
 func (d *parDecoder) scheduleAhead() {
@@ -261,28 +294,50 @@ func (d *parDecoder) scheduleAhead() {
 	}
 	lookahead := d.workers + d.readAhead + 1
 	limit := d.curGrid + lookahead
+	if !d.ratioInit {
+		// Until the first chunk confirms the observed compression ratio,
+		// only schedule the exact first chunk; otherwise the whole lookahead
+		// window is allocated at the initial (uncompressed-size) guess and
+		// produces oversized chunks.
+		limit = 0
+	}
 	for d.nextSched <= limit {
 		g := d.nextSched
-		pStart := d.gridBit(g)
+		var pStart, pNext int64
+		t := &parTask{
+			grid: g,
+			gen:  d.gen,
+			done: make(chan struct{}),
+		}
+		if g == 0 {
+			// The first chunk has no observed ratio yet: decode directly from
+			// the member start until ChunkSize output bytes then anchor the
+			// adaptive grid at the confirmed end boundary.
+			t.exact = true
+			t.startBit = d.deflateBit
+			t.targetOut = d.opts.ChunkSize
+			d.pendingTasks[g] = t
+			select {
+			case d.chCh <- t:
+			case <-d.ctx.Done():
+				close(t.done)
+				return
+			}
+			d.nextSched++
+			continue
+		}
+		d.ensureGrid(g + 1)
+		pStart = d.gridBit(g)
 		if d.size >= 0 && pStart >= d.size*8 {
 			break
 		}
-		pNext := d.gridBit(g + 1)
+		pNext = d.gridBit(g + 1)
 		if d.size >= 0 && pNext > d.size*8 {
 			pNext = d.size * 8
 		}
-		t := &parTask{
-			grid:        g,
-			gen:         d.gen,
-			done:        make(chan struct{}),
-			stopBit:     pNext,
-			searchBit:   pStart,
-			searchLimit: pNext,
-		}
-		if g == 0 {
-			t.exact = true
-			t.startBit = d.deflateBit
-		}
+		t.stopBit = pNext
+		t.searchBit = pStart
+		t.searchLimit = pNext
 		d.pendingTasks[g] = t
 		select {
 		case d.chCh <- t:
@@ -364,13 +419,18 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 				return nil, io.EOF
 			}
 			b := d.blocks[g]
-			ch = decodeSegmentScratch(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, d.maxOut, d.keepIndex, &d.serialScratch)
+			ch = decodeSegmentScratch(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, 0, d.maxOut, d.keepIndex, &d.serialScratch)
 		} else {
 			stopBit := d.gridBit(g + 1)
 			if d.size >= 0 && stopBit > d.size*8 {
 				stopBit = d.size * 8
 			}
-			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex, &d.serialScratch)
+			targetOut := 0
+			if !d.ratioInit {
+				stopBit = 0
+				targetOut = d.opts.ChunkSize
+			}
+			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, targetOut, d.maxOut, d.keepIndex, &d.serialScratch)
 		}
 		if ch.err != nil {
 			return nil, ch.err
@@ -502,6 +562,28 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	d.curBit = ch.endBit
 	d.curUnc += int64(len(out))
 	d.prevOut = out
+	if !d.bgzf && len(out) > 0 && d.curUnc > d.memberStart {
+		// Adapt the compressed grid spacing from the observed compression
+		// ratio so chunks continue to target ChunkSize uncompressed bytes.
+		bits := d.curBit - d.deflateBit
+		unc := d.curUnc - d.memberStart
+		if bits > 0 && unc > 0 {
+			step := int64(float64(d.opts.ChunkSize) * (float64(bits) / float64(unc)) / 8)
+			if step < 16<<10 {
+				step = 16 << 10
+			}
+			if step > 4<<20 {
+				step = 4 << 20
+			}
+			d.compStep = step
+			if !d.ratioInit {
+				// The first chunk ended at an output-targeted boundary;
+				// anchor the grid there instead of at the guessed step line.
+				d.gridPos = append(d.gridPos[:1], d.curBit)
+			}
+			d.ratioInit = true
+		}
+	}
 	return out, nil
 }
 
@@ -565,6 +647,9 @@ func (d *parDecoder) finishMember() error {
 	}
 	d.curGrid = 0
 	d.nextSched = 0
+	d.gridPos = append(d.gridPos[:0], d.deflateBit)
+	d.ratioInit = false
+	d.compStep = d.initStep
 	return nil
 }
 
