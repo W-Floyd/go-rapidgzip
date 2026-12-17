@@ -378,3 +378,13 @@ func BenchmarkParallelDecodeFile(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkFindCandidate(b *testing.B) {
+	comp := benchGzip(b, makePayload(1, 8<<20))
+	def := comp[10 : len(comp)-8]
+	start := len(def) * 8 / 2
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		findCandidateFrom(def, start, len(def)*8)
+	}
+}
