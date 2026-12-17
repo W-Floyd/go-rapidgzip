@@ -81,8 +81,9 @@ type parDecoder struct {
 	gen          int64
 	pendingTasks map[int]*parTask
 
-	bgzf   bool
-	blocks []bgzfBlock
+	bgzf      bool
+	blocks    []bgzfBlock
+	autoChunk bool
 }
 
 const (
@@ -131,8 +132,9 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 	if opts.Workers <= 0 {
 		opts.Workers = defOpts.Workers
 	}
-	if opts.ChunkSize <= 0 {
-		opts.ChunkSize = defOpts.ChunkSize
+	autoChunk := opts.ChunkSize == 0
+	if !autoChunk && opts.ChunkSize < 0 {
+		opts.ChunkSize = 1 << 20
 	}
 	if opts.MaxChunkRatio <= 0 {
 		opts.MaxChunkRatio = defOpts.MaxChunkRatio
@@ -171,7 +173,17 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		bgzfBlocks = blocks
 		bgzfMode = true
 	}
+	target := opts.ChunkSize
+	if autoChunk {
+		// Seed for buffer sizing and the bomb guard; the real target is
+		// resolved from the first chunk's observed ratio.
+		target = resolveAutoChunk(workers, -1, 0, 0, false)
+		opts.ChunkSize = target
+	}
 	step := int64(opts.ChunkSize)
+	if autoChunk {
+		step = int64(min(autoChunkProbe, target))
+	}
 	if step < 32<<10 {
 		step = 32 << 10
 	}
@@ -193,7 +205,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		initStep:     step,
 		compStep:     step,
 		gridPos:      []int64{deflateOff * 8},
-		maxOut:       parMaxOut(opts),
+		maxOut:       parMaxOutAuto(opts, autoChunk),
 		verifyCRC:    opts.VerifyCRC,
 		ms:           opts.Multistream,
 		spacing:      int64(opts.IndexSpacing),
@@ -216,6 +228,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		pendingTasks: make(map[int]*parTask),
 		bgzf:         bgzfMode,
 		blocks:       bgzfBlocks,
+		autoChunk:    autoChunk,
 	}
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -234,6 +247,17 @@ func parMaxOut(opts Options) int {
 		capOut = 64 << 20
 	}
 	return capOut
+}
+
+// parMaxOutAuto keeps the bomb guard valid while an auto-tuned target can
+// still grow up to autoChunkMax after the first chunk.
+func parMaxOutAuto(opts Options, auto bool) int {
+	if !auto {
+		return parMaxOut(opts)
+	}
+	o := opts
+	o.ChunkSize = max(o.ChunkSize, autoChunkMax)
+	return parMaxOut(o)
 }
 
 func (d *parDecoder) worker() {
@@ -270,7 +294,11 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if t.cancelled.Load() {
 		return
 	}
-	sc.outHint = d.opts.ChunkSize + d.opts.ChunkSize/2 + 64<<10
+	hintTarget := d.opts.ChunkSize
+	if d.autoChunk && hintTarget < autoChunkMax {
+		hintTarget = autoChunkMax
+	}
+	sc.outHint = hintTarget + hintTarget/2 + 64<<10
 	if sc.outHint > d.maxOut {
 		sc.outHint = d.maxOut
 	}
@@ -357,6 +385,9 @@ func (d *parDecoder) scheduleAhead() {
 			t.exact = true
 			t.startBit = d.deflateBit
 			t.targetOut = d.opts.ChunkSize
+			if d.autoChunk {
+				t.targetOut = min(autoChunkProbe, d.opts.ChunkSize)
+			}
 			d.pendingTasks[g] = t
 			select {
 			case d.chCh <- t:
@@ -470,6 +501,9 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 			if !d.ratioInit {
 				stopBit = 0
 				targetOut = d.opts.ChunkSize
+				if d.autoChunk {
+					targetOut = min(autoChunkProbe, d.opts.ChunkSize)
+				}
 			}
 			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, targetOut, d.maxOut, d.keepIndex, &d.serialScratch)
 		}
@@ -541,6 +575,27 @@ func (d *parDecoder) windowAt(chunkOut []byte, outPrefix int) []byte {
 	return w
 }
 
+// resolveAutoTarget applies the auto-tuning policy once the observed
+// compression ratio of the current member is known.
+func (d *parDecoder) resolveAutoTarget(bits, unc int64) {
+	if !d.autoChunk || bits <= 0 || unc <= 0 {
+		return
+	}
+	ratio := float64(bits) / 8 / float64(unc)
+	estUnc := int64(-1)
+	if d.size >= 0 {
+		comp := d.size - d.deflateBit/8
+		if comp > 0 {
+			estUnc = int64(float64(comp) / ratio)
+		}
+	}
+	target := resolveAutoChunk(d.workers, estUnc, d.opts.ChunkSize, ratio, true)
+	if target != d.opts.ChunkSize {
+		d.opts.ChunkSize = target
+		d.maxOut = parMaxOutAuto(d.opts, true)
+	}
+}
+
 func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	// The slice returned by the previous call is only valid until this one,
 	// so its backing buffer can be recycled now.
@@ -609,6 +664,7 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 		bits := d.curBit - d.deflateBit
 		unc := d.curUnc - d.memberStart
 		if bits > 0 && unc > 0 {
+			d.resolveAutoTarget(bits, unc)
 			step := int64(float64(d.opts.ChunkSize) * (float64(bits) / float64(unc)) / 8)
 			if step < 16<<10 {
 				step = 16 << 10

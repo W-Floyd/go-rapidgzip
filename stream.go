@@ -243,7 +243,9 @@ func newStreamDecoder(r io.Reader, opts Options, ix *Index) (*streamDecoder, Hea
 		opts.Workers = defOpts.Workers
 	}
 	if opts.ChunkSize <= 0 {
-		opts.ChunkSize = defOpts.ChunkSize
+		// Stream mode keeps a fixed 1 MiB target; auto-tuning is only for
+		// the seekable parallel path.
+		opts.ChunkSize = 1 << 20
 	}
 	blockSize := opts.ChunkSize
 	if blockSize < 32<<10 {

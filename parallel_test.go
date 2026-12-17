@@ -584,3 +584,69 @@ func TestResolveAutoChunkPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoChunkSizeDefaultDecodes(t *testing.T) {
+	payload := makePayload(9, 64<<20)
+	comp := gzFlushed(t, payload, 64<<10)
+	for _, workers := range []int{2, 4, 8, 16} {
+		got, err := readWithWorkers(t, comp, workers)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("w %d: err=%v equal=%v", workers, err, bytes.Equal(got, payload))
+		}
+	}
+}
+
+func TestAutoChunkSizeExplicitWins(t *testing.T) {
+	payload := makePayload(10, 8<<20)
+	comp := gzFlushed(t, payload, 64<<10)
+	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(8), WithChunkSize(512<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.parallel.dec.opts.ChunkSize; got != 512<<10 {
+		t.Fatalf("explicit target changed to %d", got)
+	}
+}
+
+func TestAutoChunkSizeIncompressible(t *testing.T) {
+	payload := fixtureChunk("random", 5, 64<<20)
+	comp := gzFlushed(t, payload, 64<<10)
+	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		t.Fatal(err)
+	}
+	got := r.parallel.dec.opts.ChunkSize
+	if got > 1<<20 {
+		t.Fatalf("incompressible target %d, want <= 1 MiB", got)
+	}
+	if got < autoChunkMin {
+		t.Fatalf("target %d below floor", got)
+	}
+}
+
+func TestStreamModeChunkSizeFixed(t *testing.T) {
+	payload := makePayload(11, 4<<20)
+	comp := gzFlushed(t, payload, 64<<10)
+	r, err := NewReaderWithOptions(&onlyReader{r: bytes.NewReader(comp)}, WithWorkers(8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.parallel == nil || r.parallel.stream == nil {
+		t.Skip("not using stream path")
+	}
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.parallel.dec.opts.ChunkSize; got != 1<<20 {
+		t.Fatalf("stream target %d, want 1 MiB", got)
+	}
+}
