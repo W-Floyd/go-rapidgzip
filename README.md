@@ -124,13 +124,18 @@ the result is written to [BENCHMARKS.md](BENCHMARKS.md). Configure the fixture
 with `BENCH_SIZE_MB`, `BENCH_BLOCK_KIB`, and `BENCH_CORPUS` (defaults 64 MiB,
 64 KiB flushes, `mixed`).
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers on an
-8 MiB mixed payload.
+See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers:
+the Go suite uses an 8 MiB mixed payload, and the rapidgzip comparison uses a
+64 MiB mixed payload with deflate block flushes every 64 KiB.
 
-\* Go's default compressor emits very large single deflate blocks for this
-synthetic payload, limiting splittable parallelism; inputs with more frequent
-block boundaries (64 KiB flushes, typical log/BGZF-style streams) scale to
-~594 MB/s at 4 workers.
+On that 64 MiB fixture the in-process library reaches ~455 MB/s at 1 worker,
+~1183 MB/s at 4 workers and ~1732 MB/s at 8 workers (CLI: ~403 MB/s at 1
+worker, scaling to ~911 MB/s at 4 and ~1256 MB/s at 8).
+
+\* Go's default compressor emits very large single deflate blocks for the
+8 MiB synthetic payload, limiting splittable parallelism; inputs with more
+frequent block boundaries (64 KiB flushes, typical log/BGZF-style streams)
+scale much further.
 
 ## License and attribution
 
