@@ -326,6 +326,29 @@ func BenchmarkParallelDecode(b *testing.B) {
 	}
 }
 
+// BenchmarkBGZFDecode decodes a BGZF file of 60 KiB blocks. workers=1 takes
+// the sequential path; workers=N the parallel decoder's BGZF mode.
+func BenchmarkBGZFDecode(b *testing.B) {
+	payload := makePayload(1, 32<<20)
+	comp := makeBGZF(b, payload)
+	for _, workers := range []int{1, runtime.GOMAXPROCS(0)} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				z, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.Copy(io.Discard, z); err != nil {
+					b.Fatal(err)
+				}
+				_ = z.Close()
+			}
+		})
+	}
+}
+
 func BenchmarkIndexedReadAt(b *testing.B) {
 	payload := makePayload(2, 8<<20)
 	comp := benchGzip(b, payload)

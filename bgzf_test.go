@@ -13,7 +13,7 @@ import (
 // writeBGZFBlock writes a single standalone gzip member with a "BC" extra
 // subfield. The deflate stream is produced with flate.BestSpeed and flushed so
 // the block is self-contained.
-func writeBGZFBlock(t *testing.T, buf *bytes.Buffer, payload []byte) {
+func writeBGZFBlock(t testing.TB, buf *bytes.Buffer, payload []byte) {
 	t.Helper()
 	var def bytes.Buffer
 	fw, err := flate.NewWriter(&def, flate.BestSpeed)
@@ -48,7 +48,7 @@ func writeBGZFBlock(t *testing.T, buf *bytes.Buffer, payload []byte) {
 	buf.Write(foot[:])
 }
 
-func makeBGZF(t *testing.T, payload []byte) []byte {
+func makeBGZF(t testing.TB, payload []byte) []byte {
 	t.Helper()
 	const blockSize = 60 * 1024
 	var buf bytes.Buffer
