@@ -14,8 +14,9 @@ const (
 	// absolute chunk-relative position p = n-dist maps to win = 32768 + p.
 	markerBase = maxMatchOffset // 32768
 
-	maxPooledOutCap  = 8 << 20 // bytes
-	maxPooledSpanCap = 1 << 16 // spans
+	maxPooledOutCap   = 8 << 20 // bytes
+	maxPooledSpanCap  = 1 << 18 // spans
+	maxPooledTaintCap = 1 << 18 // ranges
 )
 
 // outFree is a bounded LIFO free list for chunk output buffers. Unlike
@@ -181,6 +182,15 @@ func appendRange(rs []outRange, r outRange) []outRange {
 func (b *byteWriter) overlapsTaint(start, end int) bool {
 	if start >= end || len(b.taint) == 0 {
 		return false
+	}
+	// Match sources sit just behind the write position, so the last range
+	// usually decides.
+	last := b.taint[len(b.taint)-1]
+	if last.end <= start {
+		return false
+	}
+	if last.start < end {
+		return true
 	}
 	i := sort.Search(len(b.taint), func(i int) bool { return b.taint[i].end > start })
 	return i < len(b.taint) && b.taint[i].start < end

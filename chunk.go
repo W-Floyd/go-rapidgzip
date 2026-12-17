@@ -42,7 +42,7 @@ func (ch *chunk) reset() {
 	ch.startBit, ch.endBit = 0, 0
 	ch.final, ch.firstStored = false, false
 	ch.out = nil
-	ch.spans = spanList{}
+	ch.spans.reset()
 	ch.outCRC, ch.crcReady = 0, false
 	ch.marks = ch.marks[:0]
 	ch.err = nil
@@ -59,7 +59,7 @@ func releaseChunk(ch *chunk) {
 		ch.spans.spans = nil
 	}
 	ch.out = nil
-	ch.spans = spanList{}
+	ch.spans.reset()
 	ch.marks = ch.marks[:0]
 	ch.err = nil
 	chunkPool.Put(ch)
@@ -82,6 +82,7 @@ type decodeScratch struct {
 	bitBuf  []byte
 	marks   []blockMark
 	findBuf []byte
+	taint   []outRange
 	outHint int // initial output buffer capacity hint for the next chunk
 }
 
@@ -121,12 +122,13 @@ func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, re
 func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetOut, maxOut int, recordMarks bool, sc *decodeScratch) *chunk {
 	ch := getChunk()
 	ch.startBit = startBit
-	ch.spans.spans = ch.spans.spans[:0]
 	var marks []blockMark
 	var bitBuf []byte
+	var taint []outRange
 	if sc != nil {
 		marks = sc.marks[:0]
 		bitBuf = sc.bitBuf
+		taint = sc.taint[:0]
 	}
 	{
 		var b [1]byte
@@ -138,10 +140,15 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	if sc != nil && sc.outHint > hint {
 		hint = sc.outHint
 	}
-	bw := &byteWriter{out: getOutBuf(hint)[:0], maxOut: maxOut}
+	// Text-like data taints nearly every match, so a chunk can hold hundreds
+	// of thousands of spans: reuse span and taint storage across chunks.
+	bw := &byteWriter{out: getOutBuf(hint)[:0], spans: ch.spans, taint: taint, maxOut: maxOut}
 	defer func() {
 		ch.out = bw.out
 		ch.spans = bw.spans
+		if sc != nil && cap(bw.taint) <= maxPooledTaintCap {
+			sc.taint = bw.taint
+		}
 	}()
 	br := newBitReaderBuf(ra, size, startBit, bitBuf)
 	inf := &inflater{
