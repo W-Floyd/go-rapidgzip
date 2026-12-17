@@ -56,38 +56,34 @@ type flateReader interface {
 	io.ByteReader
 }
 
+// decoder is one decode path behind a Reader: sequential (seqReader),
+// speculative parallel (parallelReader) or checkpoint-based (indexedDecoder).
+type decoder interface {
+	io.ReadCloser
+	// ReadBuffer returns the next decoded bytes without copying; the slice
+	// is valid until the next call on the decoder.
+	ReadBuffer() ([]byte, error)
+	setMultistream(bool)
+}
+
 // Reader reads uncompressed data from a gzip-format stream.
 //
 // In general, a gzip file can be a concatenation of gzip members; Read
 // returns the concatenation of their uncompressed data. In that case the
 // Reader's Header is updated for each member as it is reached.
 type Reader struct {
-	Header       // valid after NewReader or Reader.Reset
-	r            flateReader
-	decompressor io.ReadCloser
-	digest       uint32 // CRC-32, IEEE polynomial (section 8)
-	size         uint32 // Uncompressed size (section 2.3.1)
-	buf          [512]byte
-	err          error
-	multistream  bool
+	Header // valid after NewReader or Reader.Reset
 
-	// opts holds configuration. It is preserved across Reset.
-	opts Options
-	// parallel, when non-nil, is the active parallel decode pipeline.
-	// When nil, decoding uses the sequential path.
-	parallel *parallelReader
-	// raw indicates a bare DEFLATE stream (no gzip framing).
-	raw bool
+	opts        Options // preserved across Reset
+	multistream bool
+	dec         decoder
+	pos         int64 // uncompressed offset of the next byte returned
 
-	// Random-access/indexed state.
-	ra      io.ReaderAt
-	raSize  int64
-	index   *Index
-	idxDec  *indexedDecoder
-	indexed bool
-	pos     int64
-	cache   *chunkCache
-	zeroBuf []byte
+	// Random access, set by NewReaderAt and NewRawReaderAt.
+	ra     io.ReaderAt
+	raSize int64
+	index  *Index
+	cache  *chunkCache
 }
 
 // NewReader creates a new Reader reading the given reader.
@@ -102,8 +98,9 @@ func NewReader(r io.Reader) (*Reader, error) {
 // NewReaderWithOptions creates a Reader with the given options. Parallel
 // decompression is enabled by default when the input allows it.
 func NewReaderWithOptions(r io.Reader, opts ...Option) (*Reader, error) {
-	z := &Reader{opts: newOptions(opts)}
-	if err := z.Reset(r); err != nil {
+	cfg := newOptions(opts)
+	z := &Reader{opts: cfg, multistream: cfg.Multistream}
+	if err := z.open(r, nil); err != nil {
 		return nil, err
 	}
 	return z, nil
@@ -112,188 +109,86 @@ func NewReaderWithOptions(r io.Reader, opts ...Option) (*Reader, error) {
 // Reset discards the Reader's state and makes it equivalent to the result of
 // its original state from NewReader, but reading from r instead.
 func (z *Reader) Reset(r io.Reader) error {
-	z.stopParallel()
-	if z.opts.raw {
-		return z.resetRaw(r)
-	}
-	return z.resetSequential(r)
+	reuse := z.closeDecoder()
+	*z = Reader{opts: z.opts, multistream: z.opts.Multistream}
+	return z.open(r, reuse)
 }
 
-func (z *Reader) resetSequential(r io.Reader) error {
-	decompressor := z.decompressor
+// closeDecoder stops the active decoder and returns it when it is a
+// seqReader, whose flate state can be reused.
+func (z *Reader) closeDecoder() *seqReader {
+	if z.dec == nil {
+		return nil
+	}
+	_ = z.dec.Close()
+	s, _ := z.dec.(*seqReader)
+	z.dec = nil
+	return s
+}
+
+// open selects a decode path for r, starting at uncompressed offset 0:
+// parallel over io.ReaderAt, parallel over a bounded read-ahead buffer, or
+// sequential. reuse, when non-nil, donates its flate state.
+func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 	opts := z.opts
-	*z = Reader{
-		decompressor: decompressor,
-		multistream:  opts.Multistream,
-		opts:         opts,
+	opts.Multistream = z.multistream
+	size := sizeOfReader(r)
+	if opts.Workers != 1 {
+		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
+			ix := opts.captureIndex(size)
+			if p, err := newParallelReader(ra, 0, size, opts, ix); err == nil {
+				z.use(p, p.hdr, ix)
+				return nil
+			}
+		}
+		ix := opts.captureIndex(size)
+		if p, err := newStreamParallelReader(r, opts, ix); err == nil {
+			z.use(p, p.hdr, ix)
+			return nil
+		}
 	}
-	if rr, ok := r.(flateReader); ok {
-		z.r = newPushbackReader(rr)
-	} else {
-		z.r = newPushbackReader(bufio.NewReader(r))
-	}
-	// Parallel pipeline may be used when the input supports random access.
-	if z.opts.Workers != 1 {
-		if ra, ok := r.(io.ReaderAt); ok {
-			if size := sizeOfReader(r); size >= 0 {
-				var ix *Index
-				if z.opts.KeepIndex {
-					ix = z.opts.emptyIndex(size)
-				}
-				if p, err := newParallelReader(ra, 0, size, z.opts, ix); err == nil {
-					z.parallel = p
-					if ix != nil {
-						z.index = ix
-					}
-					z.Header = p.header()
+	if opts.KeepIndex && !opts.raw {
+		// Checkpoint capture needs block boundaries, which the sequential
+		// flate path does not expose.
+		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
+			if hdr, deflateOff, err := parseMemberHeader(ra, size, 0); err == nil {
+				ix := opts.captureIndex(size)
+				if d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, ix, true); err == nil {
+					z.use(d, hdr, ix)
 					return nil
 				}
 			}
 		}
 	}
-	// Non-seekable inputs with multiple workers use bounded read-ahead
-	// parallel speculative decoding.
-	if z.opts.Workers != 1 {
-		var ix *Index
-		if z.opts.KeepIndex {
-			ix = z.opts.emptyIndex(0)
-		}
-		if sd, hdr, err := newStreamDecoder(r, z.opts, ix); err == nil {
-			z.parallel = &parallelReader{dec: sd.dec, hdr: hdr, ms: z.opts.Multistream, stream: sd}
-			if ix != nil {
-				z.index = ix
-			}
-			z.Header = hdr
-			return nil
-		}
+	s := reuse
+	if s == nil {
+		s = &seqReader{}
 	}
-	z.Header, z.err = z.readHeader()
-	if z.err == nil && z.opts.KeepIndex {
-		if ra, ok := r.(io.ReaderAt); ok {
-			size := sizeOfReader(r)
-			if size >= 0 {
-				z.index = z.opts.emptyIndex(size)
-				z.ra = ra
-				z.raSize = size
-				// Deflate starts after the first member header.
-				_, deflateOff, herr := parseMemberHeader(ra, size, 0)
-				if herr == nil {
-					d, derr := newIndexedDecoder(ra, size, deflateOff*8, nil, z.opts, z.index, true)
-					if derr == nil {
-						z.idxDec = d
-						z.indexed = true
-						z.pos = 0
-						// Read() takes the idxDec path; do not re-read the header.
-						return nil
-					}
-				}
-				z.index = nil
-			}
-		}
+	hdr, err := s.reset(r, opts)
+	z.use(s, hdr, nil)
+	return err
+}
+
+func (z *Reader) use(d decoder, hdr Header, ix *Index) {
+	z.dec, z.Header = d, hdr
+	if ix != nil {
+		z.index = ix
 	}
-	return z.err
 }
 
 // Multistream controls whether the reader supports multistream files.
 func (z *Reader) Multistream(ok bool) {
 	z.multistream = ok
-	if z.parallel != nil {
-		z.parallel.setMultistream(ok)
+	if z.dec != nil {
+		z.dec.setMultistream(ok)
 	}
 }
 
-func (z *Reader) readString() (string, error) {
-	var err error
-	needConv := false
-	for i := 0; ; i++ {
-		if i >= len(z.buf) {
-			return "", ErrHeader
-		}
-		z.buf[i], err = z.r.ReadByte()
-		if err != nil {
-			return "", err
-		}
-		if z.buf[i] > 0x7f {
-			needConv = true
-		}
-		if z.buf[i] == 0 {
-			z.digest = crc32.Update(z.digest, crc32.IEEETable, z.buf[:i+1])
-			if needConv {
-				s := make([]rune, 0, i)
-				for _, v := range z.buf[:i] {
-					s = append(s, rune(v))
-				}
-				return string(s), nil
-			}
-			return string(z.buf[:i]), nil
-		}
-	}
-}
-
-func (z *Reader) readHeader() (hdr Header, err error) {
-	if _, err = io.ReadFull(z.r, z.buf[:10]); err != nil {
-		return hdr, err
-	}
-	if z.buf[0] != gzipID1 || z.buf[1] != gzipID2 || z.buf[2] != gzipDeflate {
-		return hdr, ErrHeader
-	}
-	flg := z.buf[3]
-	if t := int64(le.Uint32(z.buf[4:8])); t > 0 {
-		hdr.ModTime = time.Unix(t, 0)
-	}
-	hdr.OS = z.buf[9]
-	z.digest = crc32.ChecksumIEEE(z.buf[:10])
-
-	if flg&flagExtra != 0 {
-		if _, err = io.ReadFull(z.r, z.buf[:2]); err != nil {
-			return hdr, noEOF(err)
-		}
-		z.digest = crc32.Update(z.digest, crc32.IEEETable, z.buf[:2])
-		data := make([]byte, le.Uint16(z.buf[:2]))
-		if _, err = io.ReadFull(z.r, data); err != nil {
-			return hdr, noEOF(err)
-		}
-		z.digest = crc32.Update(z.digest, crc32.IEEETable, data)
-		hdr.Extra = data
-	}
-
-	var s string
-	if flg&flagName != 0 {
-		if s, err = z.readString(); err != nil {
-			return hdr, noEOF(err)
-		}
-		hdr.Name = s
-	}
-
-	if flg&flagComment != 0 {
-		if s, err = z.readString(); err != nil {
-			return hdr, noEOF(err)
-		}
-		hdr.Comment = s
-	}
-
-	if flg&flagHdrCrc != 0 {
-		if _, err = io.ReadFull(z.r, z.buf[:2]); err != nil {
-			return hdr, noEOF(err)
-		}
-		digest := le.Uint16(z.buf[:2])
-		if digest != uint16(z.digest) {
-			return hdr, ErrHeader
-		}
-	}
-
-	z.digest = 0
-	if z.decompressor == nil {
-		pb, ok := z.r.(*pushbackReader)
-		if !ok {
-			pb = newPushbackReader(z.r)
-			z.r = pb
-		}
-		z.decompressor = newSeqDecoder(pb)
-	} else if rr, ok := z.decompressor.(flate.Resetter); ok {
-		rr.Reset(z.r, nil)
-	}
-	return hdr, nil
+// Read implements io.Reader, reading uncompressed bytes from its underlying reader.
+func (z *Reader) Read(p []byte) (int, error) {
+	n, err := z.dec.Read(p)
+	z.pos += int64(n)
+	return n, err
 }
 
 // ReadBuffer returns the next decoded chunk without copying when the active
@@ -301,104 +196,22 @@ func (z *Reader) readHeader() (hdr Header, err error) {
 // Reader and is valid only until the next call to Read, ReadBuffer, Seek,
 // Reset, or Close. Returns (nil, io.EOF) at end of stream.
 func (z *Reader) ReadBuffer() ([]byte, error) {
-	if z.indexed && z.idxDec != nil {
-		b, err := z.idxDec.takePending()
-		z.pos += int64(len(b))
-		if len(b) > 0 {
-			return b, nil
-		}
-		return nil, err
-	}
-	if z.parallel != nil {
-		b, err := z.parallel.ReadBuffer()
-		z.pos += int64(len(b))
-		if len(b) > 0 {
-			return b, nil
-		}
-		return nil, err
-	}
-	if z.zeroBuf == nil {
-		z.zeroBuf = make([]byte, 64<<10)
-	}
-	n, err := z.Read(z.zeroBuf)
-	if n > 0 {
-		return z.zeroBuf[:n], nil
+	b, err := z.dec.ReadBuffer()
+	z.pos += int64(len(b))
+	if len(b) > 0 {
+		return b, nil
 	}
 	return nil, err
-}
-
-// Read implements io.Reader, reading uncompressed bytes from its underlying reader.
-func (z *Reader) Read(p []byte) (n int, err error) {
-	if z.indexed && z.idxDec != nil {
-		n, err := z.idxDec.read(p)
-		z.pos += int64(n)
-		return n, err
-	}
-	if z.parallel != nil {
-		return z.parallel.Read(p)
-	}
-	if z.err != nil {
-		return 0, z.err
-	}
-	if z.raw {
-		n, z.err = z.decompressor.Read(p)
-		return n, z.err
-	}
-
-	for n == 0 {
-		n, z.err = z.decompressor.Read(p)
-		z.digest = crc32.Update(z.digest, crc32.IEEETable, p[:n])
-		z.size += uint32(n)
-		if z.err != io.EOF {
-			return n, z.err
-		}
-
-		// Finished file; check checksum and size.
-		if _, err := io.ReadFull(z.r, z.buf[:8]); err != nil {
-			z.err = noEOF(err)
-			return n, z.err
-		}
-		digest := le.Uint32(z.buf[:4])
-		size := le.Uint32(z.buf[4:8])
-		if digest != z.digest || size != z.size {
-			z.err = ErrChecksum
-			return n, z.err
-		}
-		z.digest, z.size = 0, 0
-
-		if !z.multistream {
-			z.err = io.EOF
-			return n, io.EOF
-		}
-		z.err = nil
-
-		if _, z.err = z.readHeader(); z.err != nil {
-			return n, z.err
-		}
-	}
-
-	return n, nil
 }
 
 // Close closes the Reader. It does not close the underlying reader.
 // In order for the GZIP checksum to be verified, the reader must be fully
 // consumed until the io.EOF.
 func (z *Reader) Close() error {
-	z.stopParallel()
-	if z.decompressor == nil {
+	if z.dec == nil {
 		return nil
 	}
-	return z.decompressor.Close()
-}
-
-// usesParallel reports whether the active decode path is parallel.
-func (z *Reader) usesParallel() bool { return z.parallel != nil }
-
-func (z *Reader) stopParallel() {
-	if z.parallel != nil {
-		z.parallel.Close()
-		z.parallel = nil
-	}
+	return z.dec.Close()
 }
 
 // WriteTo implements io.WriterTo for drop-in compatibility with code that
@@ -426,4 +239,201 @@ func (z *Reader) WriteTo(w io.Writer) (int64, error) {
 			return total, err
 		}
 	}
+}
+
+// seqReader is the single-threaded decode path: compress/gzip's Reader
+// logic over the in-house sequential inflater, or a bare flate reader for
+// raw DEFLATE.
+type seqReader struct {
+	r            flateReader
+	decompressor io.ReadCloser
+	digest       uint32 // CRC-32, IEEE polynomial (section 8)
+	size         uint32 // Uncompressed size (section 2.3.1)
+	buf          [512]byte
+	err          error
+	multistream  bool
+	raw          bool
+	chunk        []byte // ReadBuffer staging
+}
+
+// reset prepares s to decode r and returns the first member's header.
+func (s *seqReader) reset(r io.Reader, opts Options) (Header, error) {
+	*s = seqReader{
+		decompressor: s.decompressor,
+		chunk:        s.chunk,
+		multistream:  opts.Multistream,
+		raw:          opts.raw,
+	}
+	if rr, ok := r.(flateReader); ok {
+		s.r = newPushbackReader(rr)
+	} else {
+		s.r = newPushbackReader(bufio.NewReader(r))
+	}
+	if s.raw {
+		s.decompressor = flate.NewReader(s.r)
+		return Header{}, nil
+	}
+	var hdr Header
+	hdr, s.err = s.readHeader()
+	return hdr, s.err
+}
+
+func (s *seqReader) setMultistream(ok bool) { s.multistream = ok }
+
+func (s *seqReader) readString() (string, error) {
+	var err error
+	needConv := false
+	for i := 0; ; i++ {
+		if i >= len(s.buf) {
+			return "", ErrHeader
+		}
+		s.buf[i], err = s.r.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if s.buf[i] > 0x7f {
+			needConv = true
+		}
+		if s.buf[i] == 0 {
+			s.digest = crc32.Update(s.digest, crc32.IEEETable, s.buf[:i+1])
+			if needConv {
+				r := make([]rune, 0, i)
+				for _, v := range s.buf[:i] {
+					r = append(r, rune(v))
+				}
+				return string(r), nil
+			}
+			return string(s.buf[:i]), nil
+		}
+	}
+}
+
+func (s *seqReader) readHeader() (hdr Header, err error) {
+	if _, err = io.ReadFull(s.r, s.buf[:10]); err != nil {
+		return hdr, err
+	}
+	if s.buf[0] != gzipID1 || s.buf[1] != gzipID2 || s.buf[2] != gzipDeflate {
+		return hdr, ErrHeader
+	}
+	flg := s.buf[3]
+	if t := int64(le.Uint32(s.buf[4:8])); t > 0 {
+		hdr.ModTime = time.Unix(t, 0)
+	}
+	hdr.OS = s.buf[9]
+	s.digest = crc32.ChecksumIEEE(s.buf[:10])
+
+	if flg&flagExtra != 0 {
+		if _, err = io.ReadFull(s.r, s.buf[:2]); err != nil {
+			return hdr, noEOF(err)
+		}
+		s.digest = crc32.Update(s.digest, crc32.IEEETable, s.buf[:2])
+		data := make([]byte, le.Uint16(s.buf[:2]))
+		if _, err = io.ReadFull(s.r, data); err != nil {
+			return hdr, noEOF(err)
+		}
+		s.digest = crc32.Update(s.digest, crc32.IEEETable, data)
+		hdr.Extra = data
+	}
+
+	var str string
+	if flg&flagName != 0 {
+		if str, err = s.readString(); err != nil {
+			return hdr, noEOF(err)
+		}
+		hdr.Name = str
+	}
+
+	if flg&flagComment != 0 {
+		if str, err = s.readString(); err != nil {
+			return hdr, noEOF(err)
+		}
+		hdr.Comment = str
+	}
+
+	if flg&flagHdrCrc != 0 {
+		if _, err = io.ReadFull(s.r, s.buf[:2]); err != nil {
+			return hdr, noEOF(err)
+		}
+		digest := le.Uint16(s.buf[:2])
+		if digest != uint16(s.digest) {
+			return hdr, ErrHeader
+		}
+	}
+
+	s.digest = 0
+	if s.decompressor == nil {
+		pb, ok := s.r.(*pushbackReader)
+		if !ok {
+			pb = newPushbackReader(s.r)
+			s.r = pb
+		}
+		s.decompressor = newSeqDecoder(pb)
+	} else if rr, ok := s.decompressor.(flate.Resetter); ok {
+		if err := rr.Reset(s.r, nil); err != nil {
+			return hdr, err
+		}
+	}
+	return hdr, nil
+}
+
+func (s *seqReader) Read(p []byte) (n int, err error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	if s.raw {
+		n, s.err = s.decompressor.Read(p)
+		return n, s.err
+	}
+
+	for n == 0 {
+		n, s.err = s.decompressor.Read(p)
+		s.digest = crc32.Update(s.digest, crc32.IEEETable, p[:n])
+		s.size += uint32(n)
+		if s.err != io.EOF {
+			return n, s.err
+		}
+
+		// Finished file; check checksum and size.
+		if _, err := io.ReadFull(s.r, s.buf[:8]); err != nil {
+			s.err = noEOF(err)
+			return n, s.err
+		}
+		digest := le.Uint32(s.buf[:4])
+		size := le.Uint32(s.buf[4:8])
+		if digest != s.digest || size != s.size {
+			s.err = ErrChecksum
+			return n, s.err
+		}
+		s.digest, s.size = 0, 0
+
+		if !s.multistream {
+			s.err = io.EOF
+			return n, io.EOF
+		}
+		s.err = nil
+
+		if _, s.err = s.readHeader(); s.err != nil {
+			return n, s.err
+		}
+	}
+
+	return n, nil
+}
+
+func (s *seqReader) ReadBuffer() ([]byte, error) {
+	if s.chunk == nil {
+		s.chunk = make([]byte, 64<<10)
+	}
+	n, err := s.Read(s.chunk)
+	if n > 0 {
+		return s.chunk[:n], nil
+	}
+	return nil, err
+}
+
+func (s *seqReader) Close() error {
+	if s.decompressor == nil {
+		return nil
+	}
+	return s.decompressor.Close()
 }

@@ -262,6 +262,15 @@ func newStreamDecoder(r io.Reader, opts Options, ix *Index) (*streamDecoder, Hea
 	return &streamDecoder{dec: dec, buf: buf}, hdr, nil
 }
 
+// newStreamParallelReader returns a parallelReader over a non-seekable r.
+func newStreamParallelReader(r io.Reader, opts Options, ix *Index) (*parallelReader, error) {
+	sd, hdr, err := newStreamDecoder(r, opts, ix)
+	if err != nil {
+		return nil, err
+	}
+	return &parallelReader{dec: sd.dec, hdr: hdr, stream: sd}, nil
+}
+
 func (s *streamDecoder) next() ([]byte, error) {
 	out, err := s.dec.next()
 	if out != nil || err != nil {

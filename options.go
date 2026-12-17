@@ -125,6 +125,15 @@ func (o Options) emptyIndex(compressedSize int64) *Index {
 	}
 }
 
+// captureIndex returns the index to fill while reading when KeepIndex is set,
+// or nil.
+func (o Options) captureIndex(compressedSize int64) *Index {
+	if !o.KeepIndex {
+		return nil
+	}
+	return o.emptyIndex(compressedSize)
+}
+
 // Option is a functional option for Reader/Index construction.
 type Option func(*Options)
 

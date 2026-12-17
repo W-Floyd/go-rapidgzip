@@ -29,7 +29,7 @@ func TestNonSeekableParallelDecode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ms=%v: %v", ms, err)
 		}
-		if !r.usesParallel() {
+		if parallelOf(r) == nil {
 			t.Fatalf("ms=%v: non-seekable input did not use parallel path", ms)
 		}
 		got, err := io.ReadAll(r)
@@ -53,10 +53,10 @@ func TestNonSeekableUsesParallelPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if !r.usesParallel() {
+	if parallelOf(r) == nil {
 		t.Fatal("expected parallel path for non-seekable stream")
 	}
-	if r.parallel == nil || r.parallel.dec == nil {
+	if parallelOf(r) == nil || parallelOf(r).dec == nil {
 		t.Fatal("parallel decoder not initialized")
 	}
 }
@@ -144,7 +144,7 @@ func TestNonSeekableParallelReadBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	rab := r.parallel.stream.buf
+	rab := parallelOf(r).stream.buf
 	var got []byte
 	var peak int
 	for {

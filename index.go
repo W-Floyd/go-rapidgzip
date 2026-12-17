@@ -1,5 +1,7 @@
 package gzip
 
+import "slices"
+
 // Index is a set of seek checkpoints into a gzip file, compatible with the
 // GZIDX v1 format written by indexed_gzip and rapidgzip.
 type Index struct {
@@ -25,17 +27,21 @@ type Point struct {
 
 // FindPoint returns the greatest point with UncmpOffset <= off.
 func (ix *Index) FindPoint(off int64) (*Point, bool) {
-	lo, hi := 0, len(ix.Points)
-	for lo < hi {
-		mid := (lo + hi) / 2
-		if ix.Points[mid].UncmpOffset <= off {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == 0 {
+	i := ix.findPoint(off)
+	if i < 0 {
 		return nil, false
 	}
-	return &ix.Points[lo-1], true
+	return &ix.Points[i], true
+}
+
+// findPoint returns the index of the greatest point with UncmpOffset <= off,
+// or -1.
+func (ix *Index) findPoint(off int64) int {
+	i, _ := slices.BinarySearchFunc(ix.Points, off, func(p Point, off int64) int {
+		if p.UncmpOffset <= off {
+			return -1
+		}
+		return 1
+	})
+	return i - 1
 }

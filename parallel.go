@@ -939,7 +939,6 @@ func (d *parDecoder) next() ([]byte, error) {
 type parallelReader struct {
 	dec     *parDecoder
 	hdr     Header
-	ms      bool
 	stream  *streamDecoder
 	pending []byte
 	err     error
@@ -951,13 +950,10 @@ func newParallelReader(ra io.ReaderAt, base, end int64, opts Options, ix *Index)
 	if err != nil {
 		return nil, err
 	}
-	return &parallelReader{dec: dec, hdr: hdr, ms: opts.Multistream}, nil
+	return &parallelReader{dec: dec, hdr: hdr}, nil
 }
 
-func (p *parallelReader) header() Header { return p.hdr }
-
 func (p *parallelReader) setMultistream(v bool) {
-	p.ms = v
 	if p.dec != nil {
 		p.dec.ms = v
 	}

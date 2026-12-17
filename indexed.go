@@ -2,13 +2,10 @@ package gzip
 
 import (
 	"bytes"
-	"compress/flate"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
-	"os"
 	"time"
 )
 
@@ -172,7 +169,6 @@ type indexedDecoder struct {
 	opts         Options
 	inf          *inflater
 	pending      []byte
-	pos          int64 // absolute uncompressed offset of next byte to return
 	decodedPos   int64 // absolute uncompressed offset after all decoded bytes
 	finished     bool
 	err          error
@@ -345,15 +341,14 @@ func (d *indexedDecoder) finishMember() error {
 	return nil
 }
 
-// advancePos moves the absolute position forward by n consumed bytes. It must
-// be called by the consumer when bytes are removed from pending.
-func (d *indexedDecoder) advancePos(n int) {
-	d.pos += int64(n)
-}
+func (d *indexedDecoder) setMultistream(v bool) { d.multistream = v }
 
-// takePending returns buffered decoded bytes without copying and advances
-// the position marker. The returned slice is valid until the next call.
-func (d *indexedDecoder) takePending() ([]byte, error) {
+// Close is a no-op: the decoder owns no goroutines.
+func (d *indexedDecoder) Close() error { return nil }
+
+// ReadBuffer returns buffered decoded bytes without copying. The returned
+// slice is valid until the next call.
+func (d *indexedDecoder) ReadBuffer() ([]byte, error) {
 	for len(d.pending) == 0 && !d.finished {
 		if err := d.pump(); err != nil {
 			if err == io.EOF {
@@ -367,12 +362,11 @@ func (d *indexedDecoder) takePending() ([]byte, error) {
 	}
 	b := d.pending
 	d.pending = nil
-	d.advancePos(len(b))
 	return b, nil
 }
 
-// read pulls up to len(p) bytes into p.
-func (d *indexedDecoder) read(p []byte) (int, error) {
+// Read pulls up to len(p) bytes into p.
+func (d *indexedDecoder) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -396,7 +390,6 @@ func (d *indexedDecoder) read(p []byte) (int, error) {
 		}
 		n := copy(p, d.pending)
 		d.pending = d.pending[n:]
-		d.advancePos(n)
 		return n, nil
 	}
 	return 0, io.EOF
@@ -424,7 +417,6 @@ func (d *indexedDecoder) skip(n int64) error {
 		}
 		take := min(int64(len(d.pending)), n)
 		d.pending = d.pending[take:]
-		d.advancePos(int(take))
 		n -= take
 	}
 	return nil
@@ -448,7 +440,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 	}
 	buf := make([]byte, 64*1024)
 	for {
-		_, err := d.read(buf)
+		_, err := d.Read(buf)
 		if err == io.EOF {
 			break
 		}
@@ -541,18 +533,21 @@ func readerSize(ra io.ReaderAt, declared int64) int64 {
 // NewReaderAt opens a gzip reader over a random-access source, enabling Seek,
 // ReadAt, and indexed decoding.
 func NewReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
-	cfg := newOptions(opts)
+	return newReaderAt(ra, size, newOptions(opts))
+}
+
+func newReaderAt(ra io.ReaderAt, size int64, cfg Options) (*Reader, error) {
 	if size <= 0 {
 		size = readerSize(ra, size)
 	}
-	z := &Reader{opts: cfg}
-	if err := z.resetSequential(io.NewSectionReader(ra, 0, size)); err != nil {
+	z := &Reader{opts: cfg, multistream: cfg.Multistream}
+	if err := z.open(io.NewSectionReader(ra, 0, size), nil); err != nil {
 		return nil, err
 	}
-	z.ra = ra
-	z.raSize = size
+	z.ra, z.raSize = ra, size
 	if cfg.Index != nil {
 		if err := z.SetIndex(cfg.Index); err != nil {
+			_ = z.Close()
 			return nil, err
 		}
 	}
@@ -576,7 +571,6 @@ func (z *Reader) SetIndex(ix *Index) error {
 		return err
 	}
 	z.index = ix.Clone()
-	z.idxDec = nil
 	z.cache = newChunkCache(z.opts.CacheSize)
 	return nil
 }
@@ -607,24 +601,14 @@ func (z *Reader) ReadAt(p []byte, off int64) (int, error) {
 	if z.index.UncompressedSize > 0 && off >= z.index.UncompressedSize {
 		return 0, io.EOF
 	}
-	pt, ok := z.index.FindPoint(off)
-	if !ok {
+	// Decode whole checkpoint chunks (cached, with single-flight
+	// deduplication) across chunk boundaries as needed. This makes ReadAt
+	// safe for concurrent use.
+	ci := z.index.findPoint(off)
+	if ci < 0 {
 		return 0, fmt.Errorf("%w: offset %d not covered", ErrNoIndex, off)
 	}
-	// Locate the checkpoint index for the chunk containing off and decode
-	// whole chunks (cached, with single-flight deduplication) across chunk
-	// boundaries as needed. This makes ReadAt safe for concurrent use.
 	pts := z.index.Points
-	ci := -1
-	for i := range pts {
-		if &pts[i] == pt {
-			ci = i
-			break
-		}
-	}
-	if ci < 0 {
-		return 0, ErrIndexCorrupt
-	}
 	total := 0
 	cur := ci
 	pos := off
@@ -668,7 +652,7 @@ func (z *Reader) ReadAt(p []byte, off int64) (int, error) {
 				return total, derr
 			}
 			for total < len(p) {
-				n, rerr := d.read(p[total:])
+				n, rerr := d.Read(p[total:])
 				total += n
 				if rerr != nil {
 					if errors.Is(rerr, io.EOF) {
@@ -722,7 +706,9 @@ func (z *Reader) openDecoderAt(off int64) (*indexedDecoder, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: offset %d not covered", ErrNoIndex, off)
 	}
-	d, err := newIndexedDecoderAt(z.ra, z.raSize, pointBitPos(pt), pt.Window, z.opts, nil, false, pt.Window == nil)
+	opts := z.opts
+	opts.Multistream = z.multistream
+	d, err := newIndexedDecoderAt(z.ra, z.raSize, pointBitPos(pt), pt.Window, opts, nil, false, pt.Window == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -734,8 +720,9 @@ func (z *Reader) openDecoderAt(off int64) (*indexedDecoder, error) {
 	return d, nil
 }
 
-// Seek sets the offset for the next Read or Write on the uncompressed stream.
-// It requires a random-access source and an index, except for offset 0.
+// Seek implements io.Seeker over the uncompressed stream. It requires a
+// random-access source; offsets other than 0 and the current position also
+// require an index.
 func (z *Reader) Seek(offset int64, whence int) (int64, error) {
 	if z.ra == nil {
 		return 0, ErrNotSeekable
@@ -747,11 +734,8 @@ func (z *Reader) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		abs = z.pos + offset
 	case io.SeekEnd:
-		if z.index == nil || z.index.UncompressedSize == 0 {
-			// Determine uncompressed size by scanning if needed.
-			if z.index == nil {
-				return 0, ErrNoIndex
-			}
+		if z.index == nil {
+			return 0, ErrNoIndex
 		}
 		abs = z.index.UncompressedSize + offset
 	default:
@@ -760,52 +744,31 @@ func (z *Reader) Seek(offset int64, whence int) (int64, error) {
 	if abs < 0 {
 		return 0, errors.New("gzip: negative position")
 	}
+	if abs == z.pos {
+		return abs, nil
+	}
 	if abs == 0 {
+		// Restart on the full pipeline rather than a single-threaded
+		// checkpoint decoder.
+		reuse := z.closeDecoder()
+		if err := z.open(io.NewSectionReader(z.ra, 0, z.raSize), reuse); err != nil {
+			return 0, err
+		}
 		z.pos = 0
-		z.indexed = false
-		z.idxDec = nil
 		return 0, nil
 	}
 	if z.index == nil {
 		return 0, ErrNoIndex
 	}
-	pt, ok := z.index.FindPoint(abs)
-	if !ok {
-		return 0, fmt.Errorf("%w: offset %d not covered", ErrNoIndex, abs)
-	}
-	dict := pt.Window
-	var bitPos int64
-	if pt.Bits == 0 {
-		bitPos = pt.CmpOffset * 8
-	} else {
-		bitPos = pt.CmpOffset*8 - int64(pt.Bits)
-	}
-	d, err := newIndexedDecoderAt(z.ra, z.raSize, bitPos, dict, z.opts, nil, false, pt.Window == nil)
+	d, err := z.openDecoderAt(abs)
 	if err != nil {
 		return 0, err
 	}
-	if skip := abs - pt.UncmpOffset; skip > 0 {
-		if err := d.skip(skip); err != nil {
-			if errors.Is(err, io.EOF) {
-				return 0, io.EOF
-			}
-			return 0, err
-		}
-	}
-	z.idxDec = d
-	z.indexed = true
+	z.closeDecoder()
+	z.dec = d
 	z.pos = abs
 	return abs, nil
 }
 
 // Tell returns the current uncompressed offset of the next Read.
-func (z *Reader) Tell() int64 {
-	if z.indexed {
-		return z.pos
-	}
-	return z.pos
-}
-
-var _ = flate.CorruptInputError(0)
-var _ = binary.LittleEndian
-var _ = os.ErrNotExist
+func (z *Reader) Tell() int64 { return z.pos }

@@ -158,3 +158,9 @@ func TestIndexedGzipFixtureCompat(t *testing.T) {
 		t.Fatalf("index header/point table differs from fixture")
 	}
 }
+
+// parallelOf returns z's parallel decoder, or nil on another decode path.
+func parallelOf(z *Reader) *parallelReader {
+	p, _ := z.dec.(*parallelReader)
+	return p
+}

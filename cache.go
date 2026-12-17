@@ -148,7 +148,7 @@ func decodeIndexChunk(ra io.ReaderAt, size int64, opts Options, pts []Point, idx
 		buf := make([]byte, 32<<10)
 		for int64(len(out)) < need {
 			want := int(min(int64(len(buf)), need-int64(len(out))))
-			n, rerr := d.read(buf[:want])
+			n, rerr := d.Read(buf[:want])
 			out = append(out, buf[:n]...)
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
@@ -166,7 +166,7 @@ func decodeIndexChunk(ra io.ReaderAt, size int64, opts Options, pts []Point, idx
 	var out []byte
 	buf := make([]byte, 32<<10)
 	for {
-		n, rerr := d.read(buf)
+		n, rerr := d.Read(buf)
 		if n > 0 {
 			out = append(out, buf[:n]...)
 		}

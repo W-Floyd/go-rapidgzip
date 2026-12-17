@@ -436,7 +436,7 @@ func TestBenchChunkSweep(t *testing.T) {
 			}
 			best = max(best, float64(n)/(1<<20)/time.Since(start).Seconds())
 			if cs == 0 {
-				target = r.parallel.dec.opts.ChunkSize
+				target = parallelOf(r).dec.opts.ChunkSize
 			}
 			r.Close()
 		}

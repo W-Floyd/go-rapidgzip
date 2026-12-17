@@ -59,23 +59,55 @@ func TestBuildIndexAndReadAt(t *testing.T) {
 				t.Fatalf("size=%d off=%d n=%d: mismatch (got %d bytes)", size, off, n, nr)
 			}
 		}
-		// Seek + Read.
-		if size > 100 {
-			off := int64(size / 2)
-			pos, err := z.Seek(off, io.SeekStart)
+		z.Close()
+		// Seek + Read, on both the sequential and parallel paths. Each step
+		// reads up to 1000 bytes after seeking, so Tell must advance by that.
+		if size <= 2000 {
+			continue
+		}
+		half := int64(size / 2)
+		for _, workers := range []int{1, 4} {
+			z, err := NewReaderAt(bytes.NewReader(comp), int64(len(comp)), WithIndex(ix2), WithWorkers(workers))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if pos != off {
-				t.Fatalf("seek pos %d != %d", pos, off)
+			var pos int64
+			for _, step := range []struct {
+				offset int64
+				whence int
+			}{
+				{0, io.SeekCurrent},
+				{half, io.SeekStart},
+				{0, io.SeekCurrent},
+				{0, io.SeekStart},
+				{500, io.SeekCurrent},
+				{-1500, io.SeekEnd},
+				{0, io.SeekStart},
+			} {
+				want := step.offset
+				switch step.whence {
+				case io.SeekCurrent:
+					want += pos
+				case io.SeekEnd:
+					want += int64(size)
+				}
+				got, err := z.Seek(step.offset, step.whence)
+				if err != nil || got != want {
+					t.Fatalf("size=%d w=%d Seek(%d, %d) = %d, %v; want %d", size, workers, step.offset, step.whence, got, err, want)
+				}
+				buf := make([]byte, min(int64(size)-want, 1000))
+				if _, err := io.ReadFull(z, buf); err != nil {
+					t.Fatalf("size=%d w=%d read at %d: %v", size, workers, want, err)
+				}
+				if !bytes.Equal(buf, payload[want:want+int64(len(buf))]) {
+					t.Fatalf("size=%d w=%d read at %d: mismatch", size, workers, want)
+				}
+				pos = want + int64(len(buf))
+				if z.Tell() != pos {
+					t.Fatalf("size=%d w=%d Tell = %d, want %d", size, workers, z.Tell(), pos)
+				}
 			}
-			got := make([]byte, min(int64(size)-off, 1000))
-			if _, err := io.ReadFull(z, got); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(got, payload[off:off+int64(len(got))]) {
-				t.Fatal("seek read mismatch")
-			}
+			z.Close()
 		}
 	}
 }
@@ -115,7 +147,7 @@ func TestIndexDeterminismAcrossSpacingAndWorkers(t *testing.T) {
 			t.Fatalf("point %d: %v", i, err)
 		}
 		buf := make([]byte, 64)
-		if _, err := d.read(buf); err != nil {
+		if _, err := d.Read(buf); err != nil {
 			t.Fatalf("point %d read: %v", i, err)
 		}
 		if !bytes.Equal(buf[:min(64, int(a.UncompressedSize-pt.UncmpOffset))], payload[pt.UncmpOffset:pt.UncmpOffset+int64(min(64, int(a.UncompressedSize-pt.UncmpOffset)))]) {
