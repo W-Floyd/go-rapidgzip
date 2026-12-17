@@ -124,9 +124,14 @@ the result is written to [BENCHMARKS.md](BENCHMARKS.md). Configure the fixture
 with `BENCH_SIZE_MB`, `BENCH_BLOCK_KIB`, and `BENCH_CORPUS` (defaults 64 MiB,
 64 KiB flushes, `mixed`).
 
+Run `./scripts/bench-klauspost.sh` for a matched comparison against
+`github.com/klauspost/compress/gzip` and `github.com/klauspost/pgzip` on the
+same fixture. That benchmark lives in its own module (`benchmarks/klauspost`)
+so the root module stays dependency-free.
+
 See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers:
-the Go suite uses an 8 MiB mixed payload, and the rapidgzip comparison uses a
-64 MiB mixed payload with deflate block flushes every 64 KiB.
+the Go suite uses an 8 MiB mixed payload, and the rapidgzip / Klaus Post
+comparisons use a 64 MiB mixed payload with deflate block flushes every 64 KiB.
 
 On that 64 MiB fixture the in-process library reaches ~455 MB/s at 1 worker,
 ~1183 MB/s at 4 workers and ~1732 MB/s at 8 workers (CLI: ~403 MB/s at 1
