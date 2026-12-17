@@ -139,35 +139,41 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 	if opts.Workers != 1 {
 		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
 			ix := opts.captureIndex(size)
-			if p, err := newParallelReader(ra, 0, size, opts, ix); err == nil {
-				z.use(p, p.hdr, ix)
-				return nil
+			p, err := newParallelReader(ra, 0, size, opts, ix)
+			if err != nil {
+				return err
 			}
-		}
-		ix := opts.captureIndex(size)
-		if p, err := newStreamParallelReader(r, opts, ix); err == nil {
 			z.use(p, p.hdr, ix)
 			return nil
 		}
+		ix := opts.captureIndex(size)
+		p, err := newStreamParallelReader(r, opts, ix)
+		if err != nil {
+			return err
+		}
+		z.use(p, p.hdr, ix)
+		return nil
 	}
 	if opts.KeepIndex || opts.LiveCheckpoints != nil {
-		// Checkpoints need block boundaries, which the flate path does not
-		// expose, and random access to read member trailers.
+		// Checkpoints need block boundaries, which the sequential inflater
+		// does not report, and random access to read member trailers.
 		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
 			var hdr Header
 			var deflateOff int64
-			var err error
 			if !opts.raw {
-				hdr, deflateOff, err = parseMemberHeader(ra, size, 0)
-			}
-			if err == nil {
-				ix := opts.captureIndex(size)
-				cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints)
-				if d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, cp); err == nil {
-					z.use(d, hdr, ix)
-					return nil
+				var err error
+				if hdr, deflateOff, err = parseMemberHeader(ra, size, 0); err != nil {
+					return err
 				}
 			}
+			ix := opts.captureIndex(size)
+			cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints)
+			d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, cp)
+			if err != nil {
+				return err
+			}
+			z.use(d, hdr, ix)
+			return nil
 		}
 	}
 	s := reuse

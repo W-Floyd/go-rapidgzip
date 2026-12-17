@@ -140,8 +140,10 @@ type Option func(*options)
 // selects runtime.GOMAXPROCS(0); 1 forces the sequential path.
 func WithWorkers(n int) Option { return func(o *options) { o.Workers = n } }
 
-// WithChunkSize sets the target number of decompressed bytes per speculative
-// chunk. 0 (the default) auto-tunes it on the parallel seekable path.
+// WithChunkSize sets the target size of each speculative chunk in
+// decompressed bytes (not compressed bytes, unlike rapidgzip's chunk size).
+// 0, the default, auto-tunes it on the parallel seekable path; non-seekable
+// input uses 1 MiB.
 func WithChunkSize(n int) Option { return func(o *options) { o.ChunkSize = n } }
 
 // WithMaxChunkRatio bounds decompressed chunk size as a multiple of the

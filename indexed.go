@@ -24,7 +24,10 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 	}
 	var buf [10]byte
 	if n, err := ra.ReadAt(buf[:], off); n < 10 {
-		if err == io.EOF && n == 0 {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return hdr, off, err
+		}
+		if n == 0 {
 			return hdr, off, io.EOF
 		}
 		return hdr, off, io.ErrUnexpectedEOF
@@ -142,7 +145,10 @@ func endMember(ra io.ReaderAt, size, endBit int64, verify bool, crc, isize uint3
 		return 0, io.ErrUnexpectedEOF
 	}
 	var foot [8]byte
-	if _, err := ra.ReadAt(foot[:], footerOff); err != nil {
+	if n, err := ra.ReadAt(foot[:], footerOff); n < len(foot) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
 		return 0, io.ErrUnexpectedEOF
 	}
 	if verify && (le.Uint32(foot[0:4]) != crc || le.Uint32(foot[4:8]) != isize) {
