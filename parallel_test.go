@@ -317,3 +317,97 @@ func TestParallelResetAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadBufferZeroCopy(t *testing.T) {
+	payload := makePayload(11, 2<<20)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithChunkSize(64<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var got []byte
+	chunks := 0
+	for {
+		b, err := r.ReadBuffer()
+		if len(b) > 0 {
+			got = append(got, b...)
+			chunks++
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("mismatch len %d vs %d", len(got), len(payload))
+	}
+	if chunks < 2 {
+		t.Fatalf("expected multiple chunks, got %d", chunks)
+	}
+}
+
+func TestReadBufferSequentialFallback(t *testing.T) {
+	payload := makePayload(12, 300*1024)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	var got []byte
+	for {
+		b, err := r.ReadBuffer()
+		if len(b) > 0 {
+			got = append(got, b...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("mismatch len %d vs %d", len(got), len(payload))
+	}
+}
+
+func TestReadBufferConcurrentAliasing(t *testing.T) {
+	payload := makePayload(13, 256*1024)
+	comp := gz(t, payload, stdgzip.DefaultCompression)
+	r, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(4), WithChunkSize(32<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	b1, err := r.ReadBuffer()
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if len(b1) == 0 {
+		t.Fatal("empty first buffer")
+	}
+	orig := append([]byte(nil), b1...)
+	got := append([]byte(nil), b1...)
+	for {
+		b, err := r.ReadBuffer()
+		if len(b) > 0 {
+			got = append(got, b...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(b1, orig) {
+		t.Fatal("first returned slice mutated by later reads")
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("total mismatch")
+	}
+}

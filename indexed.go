@@ -359,6 +359,26 @@ func (d *indexedDecoder) advancePos(n int) {
 	d.pos += int64(n)
 }
 
+// takePending returns buffered decoded bytes without copying and advances
+// the position marker. The returned slice is valid until the next call.
+func (d *indexedDecoder) takePending() ([]byte, error) {
+	for len(d.pending) == 0 && !d.finished {
+		if err := d.pump(); err != nil {
+			if err == io.EOF {
+				return nil, io.EOF
+			}
+			return nil, err
+		}
+	}
+	if len(d.pending) == 0 {
+		return nil, io.EOF
+	}
+	b := d.pending
+	d.pending = nil
+	d.advancePos(len(b))
+	return b, nil
+}
+
 // read pulls up to len(p) bytes into p.
 func (d *indexedDecoder) read(p []byte) (int, error) {
 	if len(p) == 0 {

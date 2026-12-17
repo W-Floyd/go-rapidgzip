@@ -95,6 +95,7 @@ type Reader struct {
 	indexed bool
 	pos     int64
 	cache   *chunkCache
+	zeroBuf []byte
 }
 
 // NewReader creates a new Reader reading the given reader.
@@ -307,6 +308,37 @@ func (z *Reader) readHeader() (hdr Header, err error) {
 		rr.Reset(z.r, nil)
 	}
 	return hdr, nil
+}
+
+// ReadBuffer returns the next decoded chunk without copying when the active
+// decode path produces whole chunks. The returned slice is owned by the
+// Reader and is valid only until the next call to Read, ReadBuffer, Seek,
+// Reset, or Close. Returns (nil, io.EOF) at end of stream.
+func (z *Reader) ReadBuffer() ([]byte, error) {
+	if z.indexed && z.idxDec != nil {
+		b, err := z.idxDec.takePending()
+		z.pos += int64(len(b))
+		if len(b) > 0 {
+			return b, nil
+		}
+		return nil, err
+	}
+	if z.parallel != nil {
+		b, err := z.parallel.ReadBuffer()
+		z.pos += int64(len(b))
+		if len(b) > 0 {
+			return b, nil
+		}
+		return nil, err
+	}
+	if z.zeroBuf == nil {
+		z.zeroBuf = make([]byte, 64<<10)
+	}
+	n, err := z.Read(z.zeroBuf)
+	if n > 0 {
+		return z.zeroBuf[:n], nil
+	}
+	return nil, err
 }
 
 // Read implements io.Reader, reading uncompressed bytes from its underlying reader.

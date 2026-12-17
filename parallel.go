@@ -662,6 +662,28 @@ func (p *parallelReader) setMultistream(v bool) {
 	}
 }
 
+// ReadBuffer returns the next decoded chunk without copying. The returned
+// slice is valid until the next call to Read, ReadBuffer, or Close.
+func (p *parallelReader) ReadBuffer() ([]byte, error) {
+	if len(p.pending) > 0 {
+		b := p.pending
+		p.pending = nil
+		return b, nil
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	if p.closed {
+		return nil, io.ErrClosedPipe
+	}
+	data, err := p.dec.next()
+	if err != nil {
+		p.err = err
+		return nil, err
+	}
+	return data, nil
+}
+
 func (p *parallelReader) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		if p.err != nil {
@@ -669,22 +691,14 @@ func (p *parallelReader) Read(b []byte) (int, error) {
 		}
 		return 0, nil
 	}
-	for len(p.pending) == 0 {
-		if p.err != nil {
-			return 0, p.err
-		}
-		if p.closed {
-			return 0, io.ErrClosedPipe
-		}
-		data, err := p.dec.next()
-		if err != nil {
-			p.err = err
-			return 0, err
-		}
-		p.pending = data
+	data, err := p.ReadBuffer()
+	if len(data) == 0 {
+		return 0, err
 	}
-	n := copy(b, p.pending)
-	p.pending = p.pending[n:]
+	n := copy(b, data)
+	if n < len(data) {
+		p.pending = data[n:]
+	}
 	return n, nil
 }
 
