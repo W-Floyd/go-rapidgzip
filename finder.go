@@ -270,6 +270,54 @@ func checkDynamicHeader(b *bitSlice) bool {
 	return true
 }
 
+// precodeKraft maps four 3-bit precode lengths to their Kraft sum scaled
+// by 2^7 (low 16 bits) and the count of nonzero lengths (high 16 bits).
+var precodeKraft [1 << 12]uint32
+
+func init() {
+	for i := range precodeKraft {
+		var e uint32
+		for k := 0; k < 4; k++ {
+			if n := (i >> (3 * k)) & 7; n != 0 {
+				e += 128>>n | 1<<16
+			}
+		}
+		precodeKraft[i] = e
+	}
+}
+
+// headerRejected is a cheap necessary-condition filter for
+// checkDeflateHeader at bit pos: it rejects stored headers whose LEN/NLEN
+// disagree and dynamic headers with out-of-range counts or a precode that is
+// not a complete prefix code. It returns false (no verdict) near the end of
+// data.
+func headerRejected(data []byte, pos int) bool {
+	i := pos >> 3
+	if i+11 > len(data) {
+		return false
+	}
+	w := binary.LittleEndian.Uint64(data[i:]) >> uint(pos&7)
+	switch w & 7 {
+	case 0:
+		j := (pos + 3 + 7) >> 3
+		return binary.LittleEndian.Uint16(data[j:]) != ^binary.LittleEndian.Uint16(data[j+2:])
+	case 4:
+	default:
+		return true
+	}
+	if (w>>3)&31 > 29 || (w>>8)&31 > 29 {
+		return true
+	}
+	nclen := uint((w>>13)&15) + 4
+	p2 := pos + 17
+	pc := binary.LittleEndian.Uint64(data[p2>>3:]) >> uint(p2&7)
+	pc &= 1<<(3*nclen) - 1
+	k := precodeKraft[pc&4095] + precodeKraft[pc>>12&4095] + precodeKraft[pc>>24&4095] +
+		precodeKraft[pc>>36&4095] + precodeKraft[pc>>48&4095]
+	kraft, used := k&0xffff, k>>16
+	return kraft != 128 && (used != 1 || kraft != 64)
+}
+
 // findCandidateFrom scans bit by bit from relStart up to relLimit in data
 // (bit offsets relative to data[0]) for the first valid-looking dynamic or
 // stored block header.
@@ -290,7 +338,7 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 			v := binary.LittleEndian.Uint64(data[byteIdx:])
 			bitOff := uint(pos & 7)
 			for ; bitOff < 8 && pos < relLimit; bitOff++ {
-				if (v>>bitOff)&3 == 0 && checkDeflateHeader(data, pos) {
+				if (v>>bitOff)&3 == 0 && !headerRejected(data, pos) && checkDeflateHeader(data, pos) {
 					return pos, true
 				}
 				pos++
