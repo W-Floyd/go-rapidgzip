@@ -8,5 +8,5 @@ Remaining work for go-rapidgzip. See `PLAN.md` for the design.
 - [x] Support `NewReaderAt` with unknown compressed size (`size <= 0` / no exact size upfront).
 - [x] `RenderBuffer`-style zero-copy output (avoid copying resolved chunk buffers out).
 - [x] Parallel decoding for non-seekable inputs (read-ahead buffer abstraction like rapidgzip's `SharedFileReader`/`SinglePassFileReader`).
-- [ ] Longer fuzz runs / checked-in seed corpus for `FuzzReaderDecode` and `FuzzIndexBytes`.
+- [x] Longer fuzz runs / expanded in-code seeds for `FuzzReaderDecode` and `FuzzIndexBytes` (no corpus files checked in; nightly: `go test -fuzz=FuzzReaderDecode -fuzztime=10m ./...`).
 - [ ] CLI integration test for `cmd/rgz` (`index`→`info`→`read`/`decode` roundtrip, `-p 1` vs `-p N` identical output).

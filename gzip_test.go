@@ -15,7 +15,7 @@ var (
 	_ func(io.Reader) (*Reader, error) = NewReader
 )
 
-func gz(t *testing.T, data []byte, level int) []byte {
+func gz(t testing.TB, data []byte, level int) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w, err := stdgzip.NewWriterLevel(&b, level)
