@@ -305,9 +305,27 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 	if relLimit <= relStart || relLimit > len(data)*8 {
 		relLimit = len(data) * 8
 	}
-	for pos := relStart; pos < relLimit; pos++ {
-		if checkDeflateHeader(data, pos) {
-			return pos, true
+	pos := relStart
+	for pos < relLimit {
+		byteIdx := pos >> 3
+		if byteIdx+8 <= len(data) {
+			// Load one 64-bit word per source byte and reject the 3-bit
+			// headers that cannot pass checkDeflateHeader (BFINAL=1 or
+			// BTYPE 1/3) with a shift mask before touching bitSlice.
+			v := binary.LittleEndian.Uint64(data[byteIdx:])
+			bitOff := uint(pos & 7)
+			for ; bitOff < 8 && pos < relLimit; bitOff++ {
+				if (v>>bitOff)&3 == 0 && checkDeflateHeader(data, pos) {
+					return pos, true
+				}
+				pos++
+			}
+			continue
+		}
+		for ; pos < relLimit; pos++ {
+			if checkDeflateHeader(data, pos) {
+				return pos, true
+			}
 		}
 	}
 	return 0, false
