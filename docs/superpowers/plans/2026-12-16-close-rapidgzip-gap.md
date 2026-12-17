@@ -45,12 +45,12 @@
 - `bitReader` accepts a scratch buffer (`newBitReaderBuf`), `byteAt` uses it; `parDecoder` owns one `decodeScratch` per worker (passed via a worker-local pool or task field).
 
 **Steps:**
-- [ ] Write `markers_span_test.go` (failing first): chunk start inside long match (chunk begins mid-stream, tests both placeholder + initial window reference), repeated overlapping copies from a span (dist < span length, doubling), span merging/splitting when internal copy overlaps two spans, span at member end (final block boundary), unresolved marker error (`win < validStart` and out-of-range), BGZF rejects span, and a differential mini-test over a generated payload vs `compress/gzip` for 1,2,4,8 workers and several ChunkSizes.
-- [ ] Implement `markerSpan`/`spanList`/`byteWriter` and switch `inflater` marker mode to the byte output (`out *byteWriter`, `maxOut` checked on `len(out.out)`).
-- [ ] Migrate `decodeSegment`, `parallel.go` worker/`resolveChunk`, `bgzf.go` `verifyBGZFBlock`, `parallel_test.go` `TestMarkerDecodeAndWindow`; delete `markerBuffer`/`markerPool`/`applyWindow`/`usedWindowIndices` and adapt `window_test.go`'s `TestSparseUsedWindowEncoding` (test `spanList.usedWindowIndices()` instead).
-- [ ] Run `go test ./... -race`.
-- [ ] Benchmark: `BENCH_FIXTURE_OUT=/tmp/real.gz BENCH_SIZE_MB=1024 BENCH_BLOCK_KIB=64 BENCH_CORPUS=realistic go test -run TestWriteBenchFixture .` then `go test -bench BenchmarkFixtureFileDecode -benchmem`.
-- [ ] Commit: `parallel: byte-native chunks with sparse window spans`.
+- [x] Write `markers_span_test.go` (failing first): chunk start inside long match (chunk begins mid-stream, tests both placeholder + initial window reference), repeated overlapping copies from a span (dist < span length, doubling), span merging/splitting when internal copy overlaps two spans, span at member end (final block boundary), unresolved marker error (`win < validStart` and out-of-range), BGZF rejects span, and a differential mini-test over a generated payload vs `compress/gzip` for 1,2,4,8 workers and several ChunkSizes.
+- [x] Implement `markerSpan`/`spanList`/`byteWriter` and switch `inflater` marker mode to the byte output (`out *byteWriter`, `maxOut` checked on `len(out.out)`).
+- [x] Migrate `decodeSegment`, `parallel.go` worker/`resolveChunk`, `bgzf.go` `verifyBGZFBlock`, `parallel_test.go` `TestMarkerDecodeAndWindow`; delete `markerBuffer`/`markerPool`/`applyWindow`/`usedWindowIndices` and adapt `window_test.go`'s `TestSparseUsedWindowEncoding` (test `spanList.usedWindowIndices()` instead).
+- [x] Run `go test ./... -race`.
+- [x] Benchmark: `BENCH_FIXTURE_OUT=/tmp/real.gz BENCH_SIZE_MB=1024 BENCH_BLOCK_KIB=64 BENCH_CORPUS=realistic go test -run TestWriteBenchFixture .` then `go test -bench BenchmarkFixtureFileDecode -benchmem`.
+- [x] Commit: `parallel: byte-native chunks with sparse window spans`.
 
 ### Task 2: Pooling and allocation reduction
 
@@ -64,10 +64,10 @@
 - `chunkPool`/`spanPool` byte caps.
 
 **Steps:**
-- [ ] Add a benchmark/allocation test asserting steady-state allocs/op or total bytes are reduced (compare `-benchmem` before/after; add `TestParallelNoLeak`? keep existing).
-- [ ] Implement scratch plumbing and chunk/span pooling; ensure `Close`/error/cancel returns pending chunks.
-- [ ] `go test ./... -race`; record alloc reduction.
-- [ ] Commit: `parallel: pool chunk/span buffers and reuse per-worker decode scratch`.
+- [x] Add a benchmark/allocation test asserting steady-state allocs/op or total bytes are reduced (compare `-benchmem` before/after; add `TestParallelNoLeak`? keep existing).
+- [x] Implement scratch plumbing and chunk/span pooling; ensure `Close`/error/cancel returns pending chunks.
+- [x] `go test ./... -race`; record alloc reduction.
+- [x] Commit: `parallel: pool chunk/span buffers and reuse per-worker decode scratch`.
 
 ### Task 3: Uncompressed-target chunk sizing + adaptive grid
 
@@ -79,11 +79,11 @@
 - Scheduling: lookahead `workers + readAhead + 1`; after `resolveChunk` advances `curBit`, `curGrid = gridIndex(curBit)`; `scheduleAhead` continues; `acquireChunk` waits for the pending task at `curGrid`; if completed usable → use; if completed unusable → sync decode; if not scheduled → sync decode. Keep `cancelSkipped` and replacement logic; skip requeue when existing task is already `chunkUsable`.
 
 **Steps:**
-- [ ] Write failing tests: `TestChunkSizingTargetsUncompressed` (chunk `len(out)` in [ChunkSize, ChunkSize+maxBlockOut] for sparse ChunkSizes 256K..4M, and index parity across workers), `TestParallelVariableRatio` (mixed compressible/incompressible stream) and re-run `TestParallelEquivalence` across chunk sizes.
-- [ ] Implement `stopAtOut` in `decodeSegment` loop and adaptive grid in `parDecoder`; adjust `stream.go` safe-discard calculation (`gridBit(curGrid)/8`) still valid.
-- [ ] `go test ./... -race`.
-- [ ] Sweep ChunkSize 256K/512K/1M/2M/4M × 1/2/4/8 workers on realistic fixture; record table in `BENCHMARKS.md` (append under a sweep subsection; keep existing marker-generated tables intact).
-- [ ] Commit: `parallel: adaptive compressed grid targeting uncompressed ChunkSize`.
+- [x] Write failing tests: `TestChunkSizingTargetsUncompressed` (chunk `len(out)` in [ChunkSize, ChunkSize+maxBlockOut] for sparse ChunkSizes 256K..4M, and index parity across workers), `TestParallelVariableRatio` (mixed compressible/incompressible stream) and re-run `TestParallelEquivalence` across chunk sizes.
+- [x] Implement `stopAtOut` in `decodeSegment` loop and adaptive grid in `parDecoder`; adjust `stream.go` safe-discard calculation (`gridBit(curGrid)/8`) still valid.
+- [x] `go test ./... -race`.
+- [x] Sweep ChunkSize 256K/512K/1M/2M/4M × 1/2/4/8 workers on realistic fixture; record table in `BENCHMARKS.md` (append under a sweep subsection; keep existing marker-generated tables intact).
+- [x] Commit: `parallel: adaptive compressed grid targeting uncompressed ChunkSize`.
 
 ### Task 4: Inflater core speedup (shared)
 
@@ -96,16 +96,16 @@
 - Match copy in `dictDecoder`/`byteWriter`: word-at-a-time for short non-overlap (`dist >= 8`), keep doubling for overlap.
 
 **Steps:**
-- [ ] Add `BenchmarkSequentialDecode` / `BenchmarkParallelDecode` baseline capture.
-- [ ] Implement each micro-opt separately, run `go test ./... -race` and `go test -bench 'Sequential|FixtureFileDecode' -benchmem`, keep only changes with measurable gain; revert regressions (e.g. naive len/dist table previously regressed 512→484 MB/s).
-- [ ] Commit per kept change or one squashed `inflate: table-driven length/dist and faster match copy (measured gains)`.
+- [x] Add `BenchmarkSequentialDecode` / `BenchmarkParallelDecode` baseline capture.
+- [x] Implement each micro-opt separately, run `go test ./... -race` and `go test -bench 'Sequential|FixtureFileDecode' -benchmem`, keep only changes with measurable gain; revert regressions (e.g. naive len/dist table previously regressed 512→484 MB/s).
+- [x] Commit per kept change or one squashed `inflate: table-driven length/dist and faster match copy (measured gains)`.
 
 ### Task 5: Verification gate + benchmarks
 
 **Files:** `parallel_test.go`, new differential test file, `scripts/bench-rapidgzip.sh`, `BENCHMARKS.md`
 
 **Steps:**
-- [ ] Differential test across corpora (text, mixed, realistic, random, stored, fixed/dynamic, concatenated members, BGZF) × workers {1,2,4,8} × ChunkSize {256K,1M,4M} vs `compress/gzip`: bytes, CRC error behavior, member boundaries, `ReadBuffer` slice-lifetime test, index determinism workers/sparse/dense.
-- [ ] `go test ./... -race`, `go vet ./...`.
-- [ ] `BENCH_SIZE_MB=1024 BENCH_BLOCK_KIB=64 BENCH_CORPUS=1024` (realistic) `./scripts/bench-rapidgzip.sh` and `./scripts/bench-klauspost.sh`; default 64 MiB mixed both.
-- [ ] Update `BENCHMARKS.md`, commit: `bench: record rapidgzip gap closure results`.
+- [x] Differential test across corpora (text, mixed, realistic, random, stored, fixed/dynamic, concatenated members, BGZF) × workers {1,2,4,8} × ChunkSize {256K,1M,4M} vs `compress/gzip`: bytes, CRC error behavior, member boundaries, `ReadBuffer` slice-lifetime test, index determinism workers/sparse/dense.
+- [x] `go test ./... -race`, `go vet ./...`.
+- [x] `BENCH_SIZE_MB=1024 BENCH_BLOCK_KIB=64 BENCH_CORPUS=1024` (realistic) `./scripts/bench-rapidgzip.sh` and `./scripts/bench-klauspost.sh`; default 64 MiB mixed both.
+- [x] Update `BENCHMARKS.md`, commit: `bench: record rapidgzip gap closure results`.
