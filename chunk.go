@@ -177,7 +177,9 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		}
 	}
 	ch.endBit = inf.br.bitPos
-	ch.marks = marks
+	// Copy marks into the chunk's own storage: sc.marks is reused by the next
+	// task on this worker while this chunk may not be resolved yet.
+	ch.marks = append(ch.marks[:0], marks...)
 	if sc != nil {
 		sc.marks = marks
 		if cap(br.buf) > 0 {
