@@ -116,9 +116,13 @@ go run ./cmd/rgz decode -p 4 -o out.bin file.gz
 Run `./scripts/update-benchmarks.sh` to run the benchmark suite (including
 `compress/gzip` and `compress/flate` baselines) and refresh the generated
 results in [BENCHMARKS.md](BENCHMARKS.md). Set `BENCHTIME` / `COUNT` to adjust
-`-benchtime` / `-count`. Run `./scripts/bench-rapidgzip.sh` to benchmark
-`uvx rapidgzip` on the same fixture and update its section of
-[BENCHMARKS.md](BENCHMARKS.md).
+`-benchtime` / `-count`. Run `./scripts/bench-rapidgzip.sh` for a matched comparison against
+`rapidgzip` (via `uvx`): both CLIs (`rgz decode -p N` vs `rapidgzip -d -P N`,
+interleaved samples) and in-process libraries (Go benchmark vs Python
+`rapidgzip.RapidgzipFile`) decode the same generated multi-block fixture, and
+the result is written to [BENCHMARKS.md](BENCHMARKS.md). Configure the fixture
+with `BENCH_SIZE_MB`, `BENCH_BLOCK_KIB`, and `BENCH_CORPUS` (defaults 64 MiB,
+64 KiB flushes, `mixed`).
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers on an
 8 MiB mixed payload.
