@@ -21,7 +21,8 @@ type Options struct {
 	// runtime.GOMAXPROCS(0); 1 forces the sequential path.
 	Workers int
 	// ChunkSize is the target number of decompressed bytes decoded per
-	// speculative chunk. Default 1 MiB.
+	// speculative chunk. 0 selects an automatic target on the parallel
+	// seekable path; a positive value overrides it. Default 0 (auto).
 	ChunkSize int
 	// MaxChunkRatio bounds decompressed chunk size as a multiple of ChunkSize
 	// to guard against decompression bombs. Default 20.
@@ -57,7 +58,7 @@ type Options struct {
 func DefaultOptions() Options {
 	return Options{
 		Workers:       runtime.GOMAXPROCS(0),
-		ChunkSize:     1 << 20,
+		ChunkSize:     0,
 		MaxChunkRatio: 20,
 		ReadAhead:     0,
 		WindowSize:    1 << 15,

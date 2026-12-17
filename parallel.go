@@ -85,6 +85,47 @@ type parDecoder struct {
 	blocks []bgzfBlock
 }
 
+const (
+	autoChunkMin   = 256 << 10
+	autoChunkMax   = 4 << 20
+	autoChunkProbe = 512 << 10
+)
+
+// resolveAutoChunk returns the target uncompressed bytes per chunk for an
+// auto-tuned decoder. target <= 0 seeds from workers; ratio is the observed
+// compressed bytes per uncompressed byte; estUnc is the estimated
+// uncompressed stream size, or -1 when unknown.
+func resolveAutoChunk(workers int, estUnc int64, target int, ratio float64, ratioKnown bool) int {
+	if target <= 0 {
+		target = (32 << 20) / max(workers, 1)
+		if target < 512<<10 {
+			target = 512 << 10
+		}
+		if target > autoChunkMax {
+			target = autoChunkMax
+		}
+	}
+	if ratioKnown && ratio >= 0.85 && target > 1<<20 {
+		target = 1 << 20
+	}
+	if estUnc >= 0 {
+		limit := int(estUnc / int64(max(4*workers, 1)))
+		if limit < autoChunkMin {
+			limit = autoChunkMin
+		}
+		if target > limit {
+			target = limit
+		}
+	}
+	if target < autoChunkMin {
+		target = autoChunkMin
+	}
+	if target > autoChunkMax {
+		target = autoChunkMax
+	}
+	return target
+}
+
 func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {
 	defOpts := DefaultOptions()
 	if opts.Workers <= 0 {

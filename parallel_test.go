@@ -553,3 +553,34 @@ func TestReadBufferConcurrentAliasing(t *testing.T) {
 		t.Fatal("total mismatch")
 	}
 }
+
+func TestResolveAutoChunkPolicy(t *testing.T) {
+	const MiB = 1 << 20
+	tests := []struct {
+		name       string
+		workers    int
+		estUnc     int64
+		target     int
+		ratio      float64
+		ratioKnown bool
+		want       int
+	}{
+		{"8w seed", 8, -1, 0, 0.3, false, 4 * MiB},
+		{"16w seed", 16, -1, 0, 0.3, false, 2 * MiB},
+		{"32w seed floor", 32, -1, 0, 0.3, false, 1 * MiB},
+		{"64w seed clamp", 64, -1, 0, 0.3, false, 512 << 10},
+		{"incompressible cap", 8, -1, 4 * MiB, 0.9, true, 1 * MiB},
+		{"ratio 0.85 boundary", 8, -1, 4 * MiB, 0.85, true, 1 * MiB},
+		{"ratio 0.84 no cap", 8, -1, 4 * MiB, 0.84, true, 4 * MiB},
+		{"size cap random 64MiB/8w", 8, 64 << 20, 1 * MiB, 0.99, true, 1 * MiB},
+		{"size cap text 256MiB/16w", 16, 256 << 20, 4 * MiB, 0.2, true, 4 * MiB},
+		{"size cap 64MiB/8w compressible", 8, 64 << 20, 4 * MiB, 0.5, true, 2 * MiB},
+		{"tiny stream floor", 8, 1 << 20, 4 * MiB, 0.5, true, 256 << 10},
+		{"unknown ratio leaves seed", 8, -1, 4 * MiB, 0, false, 4 * MiB},
+	}
+	for _, tc := range tests {
+		if got := resolveAutoChunk(tc.workers, tc.estUnc, tc.target, tc.ratio, tc.ratioKnown); got != tc.want {
+			t.Errorf("%s: got %d want %d", tc.name, got, tc.want)
+		}
+	}
+}
