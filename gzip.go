@@ -86,6 +86,8 @@ type Reader struct {
 	// resetReader remembers the reader passed to the last Reset so that
 	// NewReaderWithOptions/NewReaderAt can replay it after applying options.
 	pendingOpts []Option
+	// raw indicates a bare DEFLATE stream (no gzip framing).
+	raw bool
 
 	// Random-access/indexed state.
 	ra      io.ReaderAt
@@ -387,6 +389,10 @@ func (z *Reader) Read(p []byte) (n int, err error) {
 	}
 	if z.err != nil {
 		return 0, z.err
+	}
+	if z.raw {
+		n, z.err = z.decompressor.Read(p)
+		return n, z.err
 	}
 
 	for n == 0 {

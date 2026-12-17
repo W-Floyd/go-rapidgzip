@@ -210,8 +210,8 @@ func newIndexedDecoderAt(ra io.ReaderAt, size int64, bitPos int64, dict []byte, 
 		ra:          ra,
 		size:        size,
 		opts:        opts,
-		verifyCRC:   opts.VerifyCRC && fullMember,
-		crcOpt:      opts.VerifyCRC,
+		verifyCRC:   opts.VerifyCRC && fullMember && !opts.raw,
+		crcOpt:      opts.VerifyCRC && !opts.raw,
 		partial:     !fullMember,
 		multistream: opts.Multistream,
 		ix:          ix,
@@ -287,6 +287,13 @@ func (d *indexedDecoder) pump() error {
 // finishMember validates the trailer and positions the decoder at the next
 // gzip member, if any.
 func (d *indexedDecoder) finishMember() error {
+	if d.opts.raw {
+		d.finished = true
+		if d.wantIndex {
+			d.ix.UncompressedSize = d.decodedPos
+		}
+		return nil
+	}
 	endBit := d.inf.br.bitPos
 	footerOff := (endBit + 7) / 8
 	if d.size >= 0 && footerOff+8 > d.size {

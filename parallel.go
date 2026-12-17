@@ -86,6 +86,7 @@ type parDecoder struct {
 	bgzf      bool
 	blocks    []bgzfBlock
 	autoChunk bool
+	raw       bool
 }
 
 const (
@@ -159,9 +160,16 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 	if opts.ReadAhead <= 0 {
 		opts.ReadAhead = max(2*opts.Workers, 2)
 	}
-	hdr, deflateOff, err := parseMemberHeader(ra, end, base)
-	if err != nil {
-		return nil, Header{}, err
+	var hdr Header
+	var deflateOff int64
+	if opts.raw {
+		deflateOff = base
+	} else {
+		var err error
+		hdr, deflateOff, err = parseMemberHeader(ra, end, base)
+		if err != nil {
+			return nil, Header{}, err
+		}
 	}
 	ws := opts.WindowSize
 	histMax := ws
@@ -171,18 +179,20 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 	workers := opts.Workers
 	var bgzfBlocks []bgzfBlock
 	bgzfMode := false
-	if _, _, _, ok := isBGZFHeader(ra, end, base); ok {
-		blocks, _, berr := buildBGZFTable(boundedReaderAt{ra: ra, end: end}, end-base)
-		if berr != nil {
-			return nil, Header{}, berr
+	if !opts.raw {
+		if _, _, _, ok := isBGZFHeader(ra, end, base); ok {
+			blocks, _, berr := buildBGZFTable(boundedReaderAt{ra: ra, end: end}, end-base)
+			if berr != nil {
+				return nil, Header{}, berr
+			}
+			if base != 0 {
+				// BGZF detection is only supported from offset 0; block table
+				// offsets are relative to the start of the file.
+				return nil, Header{}, fmt.Errorf("%w: BGZF with non-zero base", ErrHeader)
+			}
+			bgzfBlocks = blocks
+			bgzfMode = true
 		}
-		if base != 0 {
-			// BGZF detection is only supported from offset 0; block table
-			// offsets are relative to the start of the file.
-			return nil, Header{}, fmt.Errorf("%w: BGZF with non-zero base", ErrHeader)
-		}
-		bgzfBlocks = blocks
-		bgzfMode = true
 	}
 	target := opts.ChunkSize
 	if autoChunk {
@@ -217,8 +227,8 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		compStep:     step,
 		gridPos:      []int64{deflateOff * 8},
 		maxOut:       parMaxOutAuto(opts, autoChunk),
-		verifyCRC:    opts.VerifyCRC,
-		ms:           opts.Multistream,
+		verifyCRC:    opts.VerifyCRC && !opts.raw,
+		ms:           opts.Multistream && !opts.raw,
 		spacing:      int64(opts.IndexSpacing),
 		ws:           ws,
 		histMax:      histMax,
@@ -241,6 +251,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		bgzf:         bgzfMode,
 		blocks:       bgzfBlocks,
 		autoChunk:    autoChunk,
+		raw:          opts.raw,
 	}
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -709,6 +720,11 @@ func (d *parDecoder) finishIndex() {
 }
 
 func (d *parDecoder) finishMember() error {
+	if d.raw {
+		d.finished = true
+		d.finishIndex()
+		return nil
+	}
 	footerOff := (d.curBit + 7) / 8
 	if d.size >= 0 && footerOff+8 > d.size {
 		return io.ErrUnexpectedEOF

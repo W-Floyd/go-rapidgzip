@@ -52,6 +52,9 @@ type Options struct {
 	// is known, sparsely) instead of dense 32 KiB arrays. Default false for
 	// byte-compatibility with indexed_gzip.
 	SparseWindows bool
+
+	// raw marks a reader over a bare DEFLATE stream (no gzip framing).
+	raw bool
 }
 
 // DefaultOptions returns the options used by NewReader.
