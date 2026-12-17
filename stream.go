@@ -59,9 +59,12 @@ func newReadAheadBuffer(r io.Reader, blockSize int, maxBlocks int) *readAheadBuf
 	return b
 }
 
+// producer fills pooled blocks of blockSize bytes. A short read extends the
+// newest block in place rather than starting another, so sources that return
+// a few bytes per Read do not pin a mostly empty block each.
 func (b *readAheadBuffer) producer() {
 	defer close(b.done)
-	buf := make([]byte, b.blockSize)
+	var cur []byte // newest block, published once it holds data
 	for {
 		b.mu.Lock()
 		for !b.closed && !b.eof && b.readErr == nil && b.produced >= b.want {
@@ -71,39 +74,41 @@ func (b *readAheadBuffer) producer() {
 			b.mu.Unlock()
 			return
 		}
-		off := b.produced
 		b.mu.Unlock()
 
-		n, err := b.r.Read(buf)
-		if n > 0 {
-			data := make([]byte, n)
-			copy(data, buf[:n])
-			b.mu.Lock()
-			b.blocks = append(b.blocks, raBlock{start: off, data: data})
-			b.produced += int64(n)
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					b.eof = true
-				} else {
-					b.readErr = err
-				}
+		if len(cur) == cap(cur) {
+			cur = getOutBuf(b.blockSize)
+		}
+		n, err := b.r.Read(cur[len(cur):cap(cur)])
+		b.mu.Lock()
+		if b.closed {
+			if len(cur) == 0 {
+				putOutBuf(cur)
 			}
-			b.cond.Broadcast()
 			b.mu.Unlock()
-			if err != nil {
-				return
+			return
+		}
+		if n > 0 {
+			if len(cur) == 0 {
+				b.blocks = append(b.blocks, raBlock{start: b.produced})
 			}
-			continue
+			cur = cur[:len(cur)+n]
+			b.blocks[len(b.blocks)-1].data = cur
+			b.produced += int64(n)
+		} else if len(cur) == 0 && err != nil {
+			putOutBuf(cur)
+			cur = nil
 		}
 		if err != nil {
-			b.mu.Lock()
 			if errors.Is(err, io.EOF) {
 				b.eof = true
 			} else {
 				b.readErr = err
 			}
-			b.cond.Broadcast()
-			b.mu.Unlock()
+		}
+		b.cond.Broadcast()
+		b.mu.Unlock()
+		if err != nil {
 			return
 		}
 	}
@@ -186,11 +191,15 @@ func (b *readAheadBuffer) discardLocked(off int64) {
 		return
 	}
 	b.consumedBase = off
+	// The newest block may still be filling; close returns it.
 	i := 0
-	for i < len(b.blocks) && b.blocks[i].start+int64(len(b.blocks[i].data)) <= off {
+	for i < len(b.blocks)-1 && b.blocks[i].start+int64(len(b.blocks[i].data)) <= off {
 		i++
 	}
 	if i > 0 {
+		for _, blk := range b.blocks[:i] {
+			putOutBuf(blk.data)
+		}
 		b.blocks = append(b.blocks[:0], b.blocks[i:]...)
 	}
 	b.cond.Broadcast()
@@ -211,10 +220,17 @@ func (b *readAheadBuffer) close() error {
 		return nil
 	}
 	b.closed = true
-	b.blocks = nil
 	b.cond.Broadcast()
 	b.mu.Unlock()
 	<-b.done
+	// The producer has exited, so every block, including a partly filled
+	// newest one, is in b.blocks.
+	b.mu.Lock()
+	for _, blk := range b.blocks {
+		putOutBuf(blk.data)
+	}
+	b.blocks = nil
+	b.mu.Unlock()
 	return nil
 }
 

@@ -151,6 +151,15 @@ func TestBufferPoolLimit(t *testing.T) {
 				t.Fatalf("decode %s: err=%v equal=%v", name, err, bytes.Equal(got, payload))
 			}
 		}
+		// A stream-only source goes through the read-ahead buffer.
+		sr, err := NewReaderWithOptions(readerOnly{bytes.NewReader(inputs["gzip"])}, WithWorkers(4), WithChunkSize(256<<10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(sr); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("decode stream: err=%v", err)
+		}
+		sr.Close()
 		cut := inputs["gzip"][:len(inputs["gzip"])/2]
 		r, err := NewReaderWithOptions(bytes.NewReader(cut), WithWorkers(4), WithChunkSize(256<<10))
 		if err != nil {
