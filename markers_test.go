@@ -48,12 +48,12 @@ func TestOutBufPoolRetainsPipelineWorkingSet(t *testing.T) {
 	// Drain any existing pooled buffers to start from a clean slate.
 	outFree.mu.Lock()
 	outFree.list = nil
-	outFree.bytes = 0
+	outFree.elems = 0
 	outFree.mu.Unlock()
 	t.Cleanup(func() {
 		outFree.mu.Lock()
 		outFree.list = nil
-		outFree.bytes = 0
+		outFree.elems = 0
 		outFree.mu.Unlock()
 	})
 

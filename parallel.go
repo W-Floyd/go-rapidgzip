@@ -277,6 +277,12 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 		sc.outHint = d.maxOut
 	}
 	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.markMode, sc)
+	if t.cancelled.Load() {
+		// The consumer stops looking at a task once it cancels it.
+		discardChunk(t.ch)
+		t.ch = nil
+		return
+	}
 	t.ch.finalizeOutput()
 }
 
@@ -471,6 +477,8 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 		// a synchronous decode.
 		if chunkUsable(t.ch, d.curBit) {
 			ch = t.ch
+		} else {
+			discardChunk(t.ch)
 		}
 	}
 	if ch == nil {
@@ -505,9 +513,21 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 func (d *parDecoder) cancelSkipped() {
 	for g, t := range d.pendingTasks {
 		if g < d.curGrid {
-			t.cancelled.Store(true)
+			dropTask(t)
 			delete(d.pendingTasks, g)
 		}
+	}
+}
+
+// dropTask cancels t and recycles its chunk if it already finished; a
+// running task sees the cancellation and recycles its own chunk.
+func dropTask(t *parTask) {
+	t.cancelled.Store(true)
+	select {
+	case <-t.done:
+		discardChunk(t.ch)
+		t.ch = nil
+	default:
 	}
 }
 
@@ -774,7 +794,7 @@ func (d *parDecoder) next() ([]byte, error) {
 				default:
 				}
 				if !usable {
-					t.cancelled.Store(true)
+					dropTask(t)
 					stopBit := d.gridBit(d.curGrid + 1)
 					if d.size >= 0 && stopBit > d.size*8 {
 						stopBit = d.size * 8

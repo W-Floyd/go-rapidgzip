@@ -49,20 +49,26 @@ func (ch *chunk) reset() {
 }
 
 // releaseChunk returns a chunk to the pool after its output slice ownership
-// has been transferred (to the caller or putOutBuf). Span backing storage is
-// retained only within a bounded cap.
+// has been transferred (to the caller or putOutBuf). Span storage goes back
+// to its free list.
 func releaseChunk(ch *chunk) {
 	if ch == nil {
 		return
 	}
-	if cap(ch.spans.spans) > maxPooledSpanCap {
-		ch.spans.spans = nil
-	}
 	ch.out = nil
-	ch.spans.reset()
+	ch.spans.release()
 	ch.marks = ch.marks[:0]
 	ch.err = nil
 	chunkPool.Put(ch)
+}
+
+// discardChunk releases a chunk whose output nobody will read.
+func discardChunk(ch *chunk) {
+	if ch == nil {
+		return
+	}
+	putOutBuf(ch.out)
+	releaseChunk(ch)
 }
 
 // finalizeOutput computes the chunk CRC in the worker when the output has no
