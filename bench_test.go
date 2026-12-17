@@ -315,7 +315,7 @@ func BenchmarkParallelDecode(b *testing.B) {
 	b.SetBytes(int64(len(payload)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		z, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers), WithChunkSize(1<<20))
+		z, err := NewReaderWithOptions(bytes.NewReader(comp), WithWorkers(workers))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -367,7 +367,7 @@ func BenchmarkParallelDecodeFile(b *testing.B) {
 	b.SetBytes(int64(len(payload)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		z, err := NewReaderWithOptions(f, WithChunkSize(1<<20))
+		z, err := NewReaderWithOptions(f)
 		if err != nil {
 			b.Fatal(err)
 		}

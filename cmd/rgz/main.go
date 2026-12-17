@@ -61,7 +61,7 @@ commands:
 
 func commonDecodeFlags(fs *flag.FlagSet) (workers, chunk *int, noCRC, noMultistream *bool) {
 	workers = fs.Int("p", runtime.GOMAXPROCS(0), "number of workers (1 = sequential)")
-	chunk = fs.Int("chunk", 1<<20, "target chunk size in bytes")
+	chunk = fs.Int("chunk", 0, "target chunk size in bytes (0 = auto)")
 	noCRC = fs.Bool("no-crc", false, "disable CRC verification")
 	noMultistream = fs.Bool("no-multistream", false, "decode only the first gzip member")
 	return
@@ -252,7 +252,7 @@ func runInfo(args []string) error {
 func runBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	workers := fs.Int("p", runtime.GOMAXPROCS(0), "worker count")
-	chunk := fs.Int("chunk", 1<<20, "target chunk size")
+	chunk := fs.Int("chunk", 0, "target chunk size (0 = auto)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

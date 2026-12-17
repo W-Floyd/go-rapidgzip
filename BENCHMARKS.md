@@ -29,7 +29,7 @@ Every section below is generated — do not edit by hand. Regenerate with:
 - Verification: CRC32 on for both sides; decode discarded to `/dev/null` (CLI) or reused buffer (library)
 - Go: `go version go1.27.4 darwin/arm64`; platform: `darwin/arm64`
 
-**CLI vs CLI** (`rgz decode -p N -chunk 1048576 -o /dev/null` vs `rapidgzip -d -P N -o /dev/null`):
+**CLI vs CLI** (`rgz decode -p N -o /dev/null` vs `rapidgzip -d -P N -o /dev/null`):
 
 | tool | workers | best ms | median ms | best MB/s | median MB/s |
 | --- | ---: | ---: | ---: | ---: | ---: |

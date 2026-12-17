@@ -94,7 +94,7 @@ def run(cmd):
 
 rows = []
 for w in workers:
-    go_cmd = [rgz, "decode", "-p", str(w), "-chunk", "1048576", "-o", "/dev/null", fixture]
+    go_cmd = [rgz, "decode", "-p", str(w), "-o", "/dev/null", fixture]
     rg_cmd = [rg, "-d", "-f", "-P", str(w), "-o", "/dev/null", fixture]
     # Warmup both.
     run(go_cmd)
@@ -168,7 +168,7 @@ cat >"$tmpmd" <<EOF
 - Verification: CRC32 on for both sides; decode discarded to \`/dev/null\` (CLI) or reused buffer (library)
 - Go: \`$(go version)\`; platform: \`$(go env GOOS)/$(go env GOARCH)\`
 
-**CLI vs CLI** (\`rgz decode -p N -chunk 1048576 -o /dev/null\` vs \`rapidgzip -d -P N -o /dev/null\`):
+**CLI vs CLI** (\`rgz decode -p N -o /dev/null\` vs \`rapidgzip -d -P N -o /dev/null\`):
 
 | tool | workers | best ms | median ms | best MB/s | median MB/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
