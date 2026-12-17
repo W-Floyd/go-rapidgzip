@@ -206,6 +206,40 @@ Replace the symbol path for parallel chunks with:
 - Acceptance: no correctness failures; 8-worker and 1-worker library MB/s
   compared to rapidgzip at the same workers; CLI numbers from `rgz decode -p N`.
 
+## Decisions Made During Design Review
+
+- **Binding performance gate:** matching or beating rapidgzip at 8 workers is
+the primary gate; the inflater-core work is on the critical path, not an
+optional stretch. Single-thread target remains ~800–1000 MB/s. Acceptance is
+recorded from `scripts/bench-rapidgzip.sh` on the M4 Max; no CI performance
+gate is added, and benchmark changes must be reproducible with the existing
+scripts on any machine.
+- **Sequential path:** `Workers: 1` stays on the `seqDecoder`/`dictDecoder`
+path; it benefits from the shared inflater-core optimizations (Huffman decode,
+length/dist tables, match copy, refill) but does not move to span-based chunks.
+- **Index compatibility:** index checkpoints depend only on `IndexSpacing`,
+`WindowSize`, and confirmed member/block boundaries, never on chunk break
+positions. Existing committed fixtures and GZIDX bytes stay byte-identical
+for the same options; chunk sizing may change freely as long as index output
+and decoded bytes are unchanged across worker counts.
+- **Streaming path:** `newStreamDecoder` keeps a compressed-size-based
+read-ahead block granularity (derived from `ChunkSize` with a compressed floor)
+so the bounded memory cap stays unchanged; the adaptive compressed grid works
+with `size == -1` using observed ratios from confirmed chunks.
+- **CRC ownership:** a chunk with no window spans computes CRC32 in the worker;
+a chunk with spans defers CRC to `resolveChunk` after patching, then combines
+as today. This is accepted as residual serial cost.
+- **`ReadBuffer` contract:** the returned slice stays valid until the next
+`Read`, `ReadBuffer`, or `Close` call on that reader (unchanged); pools never
+reuse a buffer that has been handed to the caller until that next call.
+- **Pool caps:** every pool is bounded by bytes (existing `maxPooledOutCap`
+applies to output; span/scratch pools get analogous caps) and allocations
+exceeding a cap are simply not pooled (normal allocation fallback), keeping
+memory bounded under bomb inputs and high expansion ratios.
+- **BGZF and high-expansion guard:** span mode is never used for BGZF blocks
+(they cannot reference a preceding block); `MaxChunkRatio`/`ErrTooLarge`
+bomb checks remain enforced per chunk.
+
 ## What Is Left to the Builder
 
 Exact span propagation data structure and merge algorithm, pool ownership and
