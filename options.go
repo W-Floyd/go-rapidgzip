@@ -18,8 +18,8 @@ const (
 
 // Checkpoint is a confirmed DEFLATE block boundary emitted while decoding.
 // Window holds up to WindowSize uncompressed bytes immediately preceding
-// Uncompressed (nil for the first block of a stream/member); the slice is
-// owned by the receiver.
+// Uncompressed: nil for the first block of a stream or member, or with
+// WithLiveCheckpointWindows(false). The slice is owned by the receiver.
 type Checkpoint struct {
 	CompressedBit int64
 	Uncompressed  int64
@@ -47,6 +47,8 @@ type options struct {
 	KeepIndex       bool
 	SparseWindows   bool
 	LiveCheckpoints LiveCheckpoint
+	// LiveCheckpointWindows fills Checkpoint.Window. Default true.
+	LiveCheckpointWindows bool
 
 	// raw marks a reader over a bare DEFLATE stream (no gzip framing).
 	raw bool
@@ -61,6 +63,8 @@ func defaultOptions() options {
 		CacheSize:     64 << 20,
 		VerifyCRC:     true,
 		Multistream:   true,
+
+		LiveCheckpointWindows: true,
 	}
 }
 
@@ -186,7 +190,15 @@ func WithKeepIndex(v bool) Option { return func(o *options) { o.KeepIndex = v } 
 func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindows = v } }
 
 // WithLiveCheckpoints calls fn for every confirmed deflate block boundary as
-// decoding progresses.
+// decoding progresses. By the time the Read or ReadBuffer call during which
+// fn runs returns, the Reader has decoded at least Uncompressed bytes.
 func WithLiveCheckpoints(fn LiveCheckpoint) Option {
 	return func(o *options) { o.LiveCheckpoints = fn }
+}
+
+// WithLiveCheckpointWindows controls whether live checkpoints carry the
+// preceding window. Default true. Turning it off saves a copy of up to
+// 32 KiB per checkpoint for callers that keep their own decoded output.
+func WithLiveCheckpointWindows(v bool) Option {
+	return func(o *options) { o.LiveCheckpointWindows = v }
 }

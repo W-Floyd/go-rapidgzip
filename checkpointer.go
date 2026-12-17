@@ -10,12 +10,13 @@ type checkpointer struct {
 	needFirst bool // next boundary is the stream's first point (windowless)
 
 	live        LiveCheckpoint
+	liveWindows bool
 	liveLastBit int64
 	liveLastUnc int64
 }
 
 // newCheckpointer returns nil when neither ix nor live is set.
-func newCheckpointer(ix *Index, spacing int, live LiveCheckpoint) *checkpointer {
+func newCheckpointer(ix *Index, spacing int, live LiveCheckpoint, liveWindows bool) *checkpointer {
 	if ix == nil && live == nil {
 		return nil
 	}
@@ -25,6 +26,7 @@ func newCheckpointer(ix *Index, spacing int, live LiveCheckpoint) *checkpointer 
 		lastPoint:   -1,
 		needFirst:   true,
 		live:        live,
+		liveWindows: liveWindows,
 		liveLastBit: -1,
 		liveLastUnc: -1,
 	}
@@ -52,8 +54,10 @@ func (c *checkpointer) block(bit, unc int64, window func() []byte) *Point {
 	// blocks after a speculative candidate); report each position once.
 	if c.live != nil && bit > c.liveLastBit && unc > c.liveLastUnc {
 		var win []byte
-		if w := window(); len(w) > 0 {
-			win = append([]byte(nil), w...)
+		if c.liveWindows {
+			if w := window(); len(w) > 0 {
+				win = append([]byte(nil), w...)
+			}
 		}
 		c.live(Checkpoint{CompressedBit: bit, Uncompressed: unc, Window: win})
 		c.liveLastBit, c.liveLastUnc = bit, unc

@@ -556,6 +556,7 @@ func BenchmarkRawDecode(b *testing.B) {
 		{"w1", []Option{WithWorkers(1)}},
 		{"wN", nil},
 		{"wN-checkpoints", []Option{WithLiveCheckpoints(func(Checkpoint) {})}},
+		{"wN-checkpoints-nowindows", []Option{WithLiveCheckpoints(func(Checkpoint) {}), WithLiveCheckpointWindows(false)}},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			b.SetBytes(int64(len(payload)))

@@ -170,7 +170,7 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 				}
 			}
 			ix := opts.captureIndex(size)
-			cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints)
+			cp := newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints, opts.LiveCheckpointWindows)
 			d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, cp)
 			if err != nil {
 				return err
@@ -234,8 +234,8 @@ func (z *Reader) ReadBuffer() ([]byte, error) {
 // StreamEnd returns the compressed position, in bits from the start of the
 // input, just past the decoded data: the end of the final deflate block of a
 // raw stream, or of the last gzip member's trailer. ok is false until Read
-// or ReadBuffer has returned io.EOF. Any input after it was not decoded; a
-// raw stream that fills its input exactly ends at (8*size-7) or later.
+// or ReadBuffer has returned io.EOF. (bit+7)/8 is the stream's length in
+// bytes; any input after that was not decoded.
 func (z *Reader) StreamEnd() (bit int64, ok bool) {
 	if !z.eof || z.closed {
 		return 0, false

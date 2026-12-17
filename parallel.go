@@ -195,7 +195,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		verifyCRC:    opts.VerifyCRC && !opts.raw,
 		ms:           opts.Multistream && !opts.raw,
 		markMode:     markModeFor(opts, ix),
-		cp:           newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints),
+		cp:           newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints, opts.LiveCheckpointWindows),
 		ctx:          ctx,
 		cancel:       cancel,
 		chCh:         make(chan *parTask, max(64, 4*workers)),

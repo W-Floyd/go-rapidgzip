@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -78,37 +79,82 @@ func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 	}
 }
 
-func TestLiveCheckpointsRawDeduped(t *testing.T) {
+// TestLiveCheckpointsRaw checks raw-stream live checkpoints on both decode
+// paths, with and without windows: strictly increasing, not ahead of the
+// data ReadBuffer has returned, and decoding resumes correctly at each.
+func TestLiveCheckpointsRaw(t *testing.T) {
 	payload := makePayload(802, 1<<20)
 	comp := deflateFlushed(t, payload, 64<<10)
 	for _, workers := range []int{1, 8} {
-		var got []Checkpoint
-		r, err := NewRawReader(bytes.NewReader(comp), WithWorkers(workers), WithLiveCheckpoints(func(c Checkpoint) {
-			got = append(got, c)
-		}))
-		if err != nil {
-			t.Fatalf("w%d: NewRawReader: %v", workers, err)
-		}
-		_, err = io.ReadAll(r)
-		r.Close()
-		if err != nil {
-			t.Fatalf("w%d: ReadAll: %v", workers, err)
-		}
-		if len(got) == 0 {
-			t.Fatalf("w%d: no checkpoints emitted", workers)
-		}
-		for i, c := range got {
-			if i > 0 && (c.CompressedBit <= got[i-1].CompressedBit || c.Uncompressed <= got[i-1].Uncompressed) {
-				t.Fatalf("w%d: checkpoint %d: (%d,%d) not after (%d,%d)", workers, i, c.CompressedBit, c.Uncompressed, got[i-1].CompressedBit, got[i-1].Uncompressed)
+		for _, windows := range []bool{true, false} {
+			name := fmt.Sprintf("w%d windows=%v", workers, windows)
+			var got []Checkpoint
+			var delivered int64
+			var pendingCheck []int // checkpoints fired during the current ReadBuffer
+			r, err := NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), WithWorkers(workers), WithLiveCheckpointWindows(windows), WithLiveCheckpoints(func(c Checkpoint) {
+				pendingCheck = append(pendingCheck, len(got))
+				got = append(got, c)
+			}))
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
 			}
-			if c.Uncompressed > 0 {
-				start := int(c.Uncompressed) - len(c.Window)
-				if start < 0 || !bytes.Equal(c.Window, payload[start:int(c.Uncompressed)]) {
-					t.Fatalf("w%d: checkpoint %d: window mismatch at %d", workers, i, c.Uncompressed)
+			for {
+				b, err := r.ReadBuffer()
+				delivered += int64(len(b))
+				for _, i := range pendingCheck {
+					if got[i].Uncompressed > delivered {
+						t.Fatalf("%s: checkpoint %d at %d ahead of %d bytes read", name, i, got[i].Uncompressed, delivered)
+					}
+				}
+				pendingCheck = pendingCheck[:0]
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+			}
+			r.Close()
+			if len(got) < 8 {
+				t.Fatalf("%s: only %d checkpoints", name, len(got))
+			}
+			for i, c := range got {
+				if i > 0 && (c.CompressedBit <= got[i-1].CompressedBit || c.Uncompressed <= got[i-1].Uncompressed) {
+					t.Fatalf("%s: checkpoint %d: (%d,%d) not after (%d,%d)", name, i, c.CompressedBit, c.Uncompressed, got[i-1].CompressedBit, got[i-1].Uncompressed)
+				}
+				want := payload[max(0, int(c.Uncompressed)-maxMatchOffset):c.Uncompressed]
+				switch {
+				case !windows && c.Window != nil:
+					t.Fatalf("%s: checkpoint %d has a window", name, i)
+				case windows && c.Uncompressed > 0 && !bytes.Equal(c.Window, want):
+					t.Fatalf("%s: checkpoint %d: window mismatch at %d", name, i, c.Uncompressed)
+				}
+				if i%5 != 0 {
+					continue
+				}
+				// Resume from the caller's own copy of the plain text.
+				var dict []byte
+				if c.Uncompressed > 0 {
+					dict = want
+				}
+				d, err := newIndexedDecoder(bytes.NewReader(comp), int64(len(comp)), c.CompressedBit, dict, rawOptionsForTest(), nil)
+				if err != nil {
+					t.Fatalf("%s: resume at checkpoint %d: %v", name, i, err)
+				}
+				buf := make([]byte, min(64<<10, len(payload)-int(c.Uncompressed)))
+				if _, err := io.ReadFull(d, buf); err != nil || !bytes.Equal(buf, payload[c.Uncompressed:int(c.Uncompressed)+len(buf)]) {
+					t.Fatalf("%s: resume at checkpoint %d (%d): err %v or mismatch", name, i, c.Uncompressed, err)
 				}
 			}
 		}
 	}
+}
+
+func rawOptionsForTest() options {
+	o := defaultOptions()
+	o.raw = true
+	o.Multistream = false
+	return o
 }
 
 func TestLiveCheckpointWindowResumes(t *testing.T) {

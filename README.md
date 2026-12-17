@@ -39,6 +39,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
 | `WithSparseWindows(v)` | `false` | Store index windows compressed/sparse instead of dense (not readable by `indexed_gzip`). |
 | `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. With `WithWorkers(1)` the source must implement `io.ReaderAt`. |
+| `WithLiveCheckpointWindows(v)` | `true` | Fill `Checkpoint.Window`; turn off to skip the up-to-32 KiB copy per checkpoint. |
 
 ## Raw DEFLATE streams
 

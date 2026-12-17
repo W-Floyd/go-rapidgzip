@@ -414,7 +414,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts options) (*Index, error) {
 		return nil, err
 	}
 	ix := opts.emptyIndex(size)
-	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, newCheckpointer(ix, opts.IndexSpacing, nil))
+	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, newCheckpointer(ix, opts.IndexSpacing, nil, false))
 	if err != nil {
 		return nil, err
 	}
