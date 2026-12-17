@@ -42,8 +42,12 @@ overhead the per-chunk-overhead plan removes).
   No new public option.
 - **First chunk:** probed at 512 KiB (or less at EOF) so a large seed does not
   decode 4 MiB of incompressible data before the cap applies.
-- **Clamp:** `[256 KiB, 4 MiB]`. Size cap: `size / (8 * workers)` when the
-  stream size is known (8 chunks per worker minimum).
+- **Clamp:** `[256 KiB, 4 MiB]`. Size cap: `estUnc / (4 * workers)` when
+  the stream size is known (4 chunks per worker minimum), where `estUnc` is
+  the compressed file size divided by the first-chunk compression ratio.
+  Four (not eight) matches the measurements: text 256 MiB / 16w -> 4 MiB
+  (5015 MB/s peak), random 64 MiB / 8w -> 2 MiB (2319 MB/s peak, 4013 at
+  16w with 1 MiB).
 - **Unchanged:** `Workers: 1`, non-seekable stream mode (fixed 1 MiB),
   BGZF (block-bounded tasks), GZIDX v1 bytes, `MaxChunkRatio` and
   `maxPooledOutCap` guards.
@@ -54,7 +58,7 @@ overhead the per-chunk-overhead plan removes).
 seed   = clamp(32 MiB / workers, 512 KiB, 4 MiB)   // 8w -> 4 MiB, 16w -> 2 MiB
 target = seed
 if ratioKnown && ratio >= 0.85 { target = min(target, 1 MiB) } // incompressible
-if size >= 0 { target = min(target, max(256 KiB, size / (8 * workers))) }
+if estUnc >= 0 { target = min(target, max(256 KiB, estUnc / (4 * workers))) }
 target = clamp(target, 256 KiB, 4 MiB)
 ```
 
