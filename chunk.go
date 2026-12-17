@@ -132,7 +132,7 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, maxOut 
 			ch.firstStored = (uint32(b[0])>>uint(startBit&7))&6 == 0
 		}
 	}
-	bw := &byteWriter{out: getOutBuf(64 << 10), maxOut: maxOut}
+	bw := &byteWriter{out: getOutBuf(64 << 10)[:0], maxOut: maxOut}
 	defer func() {
 		ch.out = bw.out
 		ch.spans = bw.spans
