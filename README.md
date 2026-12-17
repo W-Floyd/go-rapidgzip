@@ -121,10 +121,11 @@ _ = ix.Validate(compSize, uncSize)
   default (`Multistream(true)` / `Reader.Multistream`). Random access indexes
   the uncompressed stream across members; checkpoints at member boundaries
   carry no window.
-- **Non-seekable input:** `NewReader`/`NewReaderWithOptions` parallelize only
-  when the source implements `io.ReaderAt` (e.g. `*os.File`, `bytes.Reader`).
-  For generic streaming readers the sequential path is used; `Seek`/`ReadAt`
-  return `ErrNotSeekable`.
+- **Non-seekable input:** `NewReader`/`NewReaderWithOptions` decode generic
+  streams in parallel through a bounded read-ahead buffer (sized from
+  `Workers`, `ReadAhead` and `ChunkSize`); sources implementing `io.ReaderAt`
+  skip the buffer. `Seek`/`ReadAt` need `NewReaderAt` and otherwise return
+  `ErrNotSeekable`.
 - **`BuildIndexReader`:** builds an index from a non-seekable stream in a
   single pass; the reader is consumed to EOF.
 - **Errors:** `ErrHeader`, `ErrChecksum` (stdlib-compatible), plus
