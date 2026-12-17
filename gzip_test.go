@@ -120,3 +120,34 @@ func TestSourceErrorPropagates(t *testing.T) {
 		}
 	}
 }
+
+func TestReadAfterClose(t *testing.T) {
+	payload := makePayload(43, 4<<20)
+	gzComp := gz(t, payload, stdgzip.DefaultCompression)
+	rawComp := deflateBytes(t, payload)
+	for _, workers := range []int{1, 4} {
+		for name, open := range map[string]func() (*Reader, error){
+			"gzip":        func() (*Reader, error) { return NewReaderWithOptions(bytes.NewReader(gzComp), WithWorkers(workers)) },
+			"gzip-stream": func() (*Reader, error) { return NewReaderWithOptions(readerOnly{bytes.NewReader(gzComp)}, WithWorkers(workers)) },
+			"raw":         func() (*Reader, error) { return NewRawReader(bytes.NewReader(rawComp), WithWorkers(workers)) },
+		} {
+			r, err := open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A small read leaves decoded data buffered behind the Reader.
+			if _, err := r.Read(make([]byte, 100)); err != nil {
+				t.Fatalf("%s w%d: %v", name, workers, err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatalf("%s w%d: Close: %v", name, workers, err)
+			}
+			if n, err := r.Read(make([]byte, 100)); n != 0 || !errors.Is(err, ErrClosed) {
+				t.Errorf("%s w%d: Read after Close = %d, %v; want 0, ErrClosed", name, workers, n, err)
+			}
+			if b, err := r.ReadBuffer(); len(b) != 0 || !errors.Is(err, ErrClosed) {
+				t.Errorf("%s w%d: ReadBuffer after Close = %d bytes, %v; want ErrClosed", name, workers, len(b), err)
+			}
+		}
+	}
+}

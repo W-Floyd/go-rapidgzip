@@ -699,6 +699,9 @@ func (z *Reader) openDecoderAt(off int64) (*indexedDecoder, error) {
 // random-access source; offsets other than 0 and the current position also
 // require an index.
 func (z *Reader) Seek(offset int64, whence int) (int64, error) {
+	if z.closed {
+		return 0, ErrClosed
+	}
 	if z.ra == nil {
 		return 0, ErrNotSeekable
 	}
@@ -740,7 +743,7 @@ func (z *Reader) Seek(offset int64, whence int) (int64, error) {
 		return 0, err
 	}
 	z.closeDecoder()
-	z.dec = d
+	z.dec, z.eof = d, false
 	z.pos = abs
 	return abs, nil
 }

@@ -78,6 +78,8 @@ type Reader struct {
 	multistream bool
 	dec         decoder
 	pos         int64 // uncompressed offset of the next byte returned
+	eof         bool  // dec has returned io.EOF
+	closed      bool
 
 	// Random access, set by NewReaderAt and NewRawReaderAt.
 	ra     io.ReaderAt
@@ -186,7 +188,7 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 }
 
 func (z *Reader) use(d decoder, hdr Header, ix *Index) {
-	z.dec, z.Header = d, hdr
+	z.dec, z.Header, z.eof = d, hdr, false
 	if ix != nil {
 		z.index = ix
 	}
@@ -202,8 +204,12 @@ func (z *Reader) Multistream(ok bool) {
 
 // Read implements io.Reader, reading uncompressed bytes from its underlying reader.
 func (z *Reader) Read(p []byte) (int, error) {
+	if z.closed {
+		return 0, ErrClosed
+	}
 	n, err := z.dec.Read(p)
 	z.pos += int64(n)
+	z.eof = err == io.EOF
 	return n, err
 }
 
@@ -212,8 +218,12 @@ func (z *Reader) Read(p []byte) (int, error) {
 // Reader and is valid only until the next call to Read, ReadBuffer, Seek,
 // Reset, or Close. Returns (nil, io.EOF) at end of stream.
 func (z *Reader) ReadBuffer() ([]byte, error) {
+	if z.closed {
+		return nil, ErrClosed
+	}
 	b, err := z.dec.ReadBuffer()
 	z.pos += int64(len(b))
+	z.eof = err == io.EOF
 	if len(b) > 0 {
 		return b, nil
 	}
@@ -224,6 +234,7 @@ func (z *Reader) ReadBuffer() ([]byte, error) {
 // In order for the GZIP checksum to be verified, the reader must be fully
 // consumed until the io.EOF.
 func (z *Reader) Close() error {
+	z.closed = true
 	if z.dec == nil {
 		return nil
 	}
