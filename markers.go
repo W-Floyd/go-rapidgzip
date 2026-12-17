@@ -126,8 +126,8 @@ func (b *byteWriter) ensureCap(extra int) {
 	if newCap < need {
 		newCap = need
 	}
-	nd := make([]byte, len(b.out), newCap)
-	copy(nd, b.out)
+	nd := getOutBuf(newCap)
+	nd = append(nd, b.out...)
 	putOutBuf(b.out)
 	b.out = nd
 }

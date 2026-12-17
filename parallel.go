@@ -302,7 +302,7 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if d.autoChunk && hintTarget < autoChunkMax {
 		hintTarget = autoChunkMax
 	}
-	sc.outHint = hintTarget + hintTarget/2 + 64<<10
+	sc.outHint = hintTarget + hintTarget/4 + 64<<10
 	if sc.outHint > d.maxOut {
 		sc.outHint = d.maxOut
 	}
