@@ -102,6 +102,8 @@ type decodeScratch struct {
 	marks   []blockMark
 	findBuf []byte
 	outHint int // initial output buffer capacity hint for the next chunk
+
+	unchecked bool // decode with WithUnsafeDecode's loops
 }
 
 // boundedReaderAt restricts reads to offsets below end.
@@ -166,8 +168,9 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	}()
 	br := newBitReaderBuf(ra, size, startBit, bitBuf)
 	inf := &inflater{
-		br: br,
-		bw: bw,
+		br:        br,
+		bw:        bw,
+		unchecked: sc != nil && sc.unchecked,
 	}
 	if err := inf.br.init(startBit); err != nil {
 		ch.err = err

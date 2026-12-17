@@ -250,6 +250,7 @@ func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, op
 		return nil, err
 	}
 	inf.pause = true
+	inf.unchecked = opts.UnsafeDecode
 	d.inf = inf
 	return d, nil
 }
@@ -322,6 +323,7 @@ func (d *indexedDecoder) finishMember() error {
 		return err
 	}
 	inf.pause = true
+	inf.unchecked = d.opts.UnsafeDecode
 	d.inf = inf
 	return nil
 }

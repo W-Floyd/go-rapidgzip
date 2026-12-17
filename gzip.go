@@ -301,6 +301,7 @@ type seqReader struct {
 	base       int64 // byte offset of the current deflate stream
 	memberUnc  int64 // total at the current member's start
 	started    bool  // a deflate stream has been started
+	unchecked  bool  // WithUnsafeDecode
 }
 
 // reset prepares s to decode r and returns the first member's header. cp,
@@ -314,6 +315,7 @@ func (s *seqReader) reset(r io.Reader, opts options, cp *checkpointer) (Header, 
 		endBit:      -1,
 		cp:          cp,
 		windowSize:  opts.WindowSize,
+		unchecked:   opts.UnsafeDecode,
 	}
 	if s.raw {
 		s.err = s.resetInflater()
@@ -340,6 +342,7 @@ func (s *seqReader) resetInflater() error {
 	} else if err := s.dec.Reset(s.r, nil); err != nil {
 		return err
 	}
+	s.dec.inf.unchecked = s.unchecked
 	s.dec.block = nil
 	if s.cp != nil {
 		s.dec.block = s.block

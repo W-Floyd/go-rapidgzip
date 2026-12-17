@@ -543,6 +543,9 @@ type inflater struct {
 	copyLen    int
 	storedLeft int
 
+	// unchecked selects the generated fast loops without bounds checks.
+	unchecked bool
+
 	// Byte output mode (parallel speculative chunks). When bw != nil the
 	// dictionary is bypassed and output is written into bw.out with window
 	// references recorded as spans.
@@ -748,9 +751,14 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 	for {
 		var done bool
 		var err error
-		if f.bw != nil {
+		switch {
+		case f.bw != nil && f.unchecked:
+			done, err = f.fastBytesUnsafe(top, hd)
+		case f.bw != nil:
 			done, err = f.fastBytes(top, hd)
-		} else {
+		case f.unchecked:
+			done, err = f.fastDictUnsafe(top, hd)
+		default:
 			done, err = f.fastDict(top, hd)
 		}
 		if err != nil {
@@ -909,6 +917,8 @@ func (f *inflater) pauseStored(err error, remaining int) error {
 	return nil
 }
 
+//go:generate go run ./internal/genunsafe/cmd
+
 // fastBytes decodes symbols into the byte writer while at least eight input
 // bytes remain buffered, so one refill per symbol pair covers the longest
 // length/distance sequence (48 bits). It returns done at end of block, and
@@ -939,7 +949,7 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			bw.ensureCap(2 * 258)
 			out = bw.out
 		}
-		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
+		b |= load64(buf, off) << nb
 		take := (63 - nb) >> 3
 		off += int(take)
 		nb += take * 8
@@ -1047,12 +1057,12 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 		switch {
 		case dist >= 8:
 			for i := 0; i < length; i += 8 {
-				binary.LittleEndian.PutUint64(o[pos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+				store64(o, pos+i, load64(o, src+i))
 			}
 		case dist == 1:
 			w := uint64(o[src]) * 0x0101010101010101
 			for i := 0; i < length; i += 8 {
-				binary.LittleEndian.PutUint64(o[pos+i:], w)
+				store64(o, pos+i, w)
 			}
 		default:
 			for filled := copy(out[pos:], out[src:pos]); filled < length; {
@@ -1089,7 +1099,7 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	wrPos := dd.wrPos
 	limit := len(hist) - fastDictSlack
 	for off+8 <= len(buf) && wrPos <= limit {
-		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
+		b |= load64(buf, off) << nb
 		take := (63 - nb) >> 3
 		off += int(take)
 		nb += take * 8
@@ -1098,27 +1108,27 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		if int32(e) < 0 {
 			// Up to five root-table literals (<= 11 bits each) fit the
 			// refill: nb >= 56 here.
-			hist[wrPos] = byte(e >> huffmanValueShift)
+			store8(hist, wrPos, byte(e >> huffmanValueShift))
 			n := uint(e & huffmanCountMask)
 			b >>= n
 			nb -= n
 			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-				hist[wrPos+1] = byte(e >> huffmanValueShift)
+				store8(hist, wrPos+1, byte(e >> huffmanValueShift))
 				n = uint(e & huffmanCountMask)
 				b >>= n
 				nb -= n
 				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-					hist[wrPos+2] = byte(e >> huffmanValueShift)
+					store8(hist, wrPos+2, byte(e >> huffmanValueShift))
 					n = uint(e & huffmanCountMask)
 					b >>= n
 					nb -= n
 					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-						hist[wrPos+3] = byte(e >> huffmanValueShift)
+						store8(hist, wrPos+3, byte(e >> huffmanValueShift))
 						n = uint(e & huffmanCountMask)
 						b >>= n
 						nb -= n
 						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
-							hist[wrPos+4] = byte(e >> huffmanValueShift)
+							store8(hist, wrPos+4, byte(e >> huffmanValueShift))
 							n = uint(e & huffmanCountMask)
 							b >>= n
 							nb -= n
@@ -1146,7 +1156,7 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		nb -= n
 		v := e >> huffmanValueShift
 		if v < 256 {
-			hist[wrPos] = byte(v)
+			store8(hist, wrPos, byte(v))
 			wrPos++
 			continue
 		}
@@ -1189,7 +1199,7 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			src += len(hist)
 			o := hist[:cap(hist)]
 			for i := 0; i < length; i += 8 {
-				binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+				store64(o, wrPos+i, load64(o, src+i))
 			}
 			wrPos = end
 			continue
@@ -1210,12 +1220,12 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		switch {
 		case dist >= 8:
 			for i := 0; i < length; i += 8 {
-				binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+				store64(o, wrPos+i, load64(o, src+i))
 			}
 		case dist == 1:
 			w := uint64(o[src]) * 0x0101010101010101
 			for i := 0; i < length; i += 8 {
-				binary.LittleEndian.PutUint64(o[wrPos+i:], w)
+				store64(o, wrPos+i, w)
 			}
 		default:
 			for filled := copy(hist[wrPos:end], hist[src:wrPos]); filled < length; {
@@ -1247,12 +1257,12 @@ func lzCopy(o []byte, pos, src, length int) {
 	switch dist := pos - src; {
 	case dist >= 8:
 		for i := 0; i < length; i += 8 {
-			binary.LittleEndian.PutUint64(o[pos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+			store64(o, pos+i, load64(o, src+i))
 		}
 	case dist == 1:
 		w := uint64(o[src]) * 0x0101010101010101
 		for i := 0; i < length; i += 8 {
-			binary.LittleEndian.PutUint64(o[pos+i:], w)
+			store64(o, pos+i, w)
 		}
 	default:
 		end := pos + length

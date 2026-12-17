@@ -219,6 +219,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		blocks:       bgzfBlocks,
 		autoChunk:    autoChunk,
 	}
+	d.serialScratch.unchecked = opts.UnsafeDecode
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go d.worker()
@@ -251,7 +252,7 @@ func parMaxOutAuto(opts options, auto bool) int {
 
 func (d *parDecoder) worker() {
 	defer d.wg.Done()
-	sc := &decodeScratch{}
+	sc := &decodeScratch{unchecked: d.opts.UnsafeDecode}
 	for {
 		select {
 		case <-d.ctx.Done():

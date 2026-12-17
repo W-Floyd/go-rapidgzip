@@ -40,6 +40,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithSparseWindows(v)` | `false` | Store index windows compressed/sparse instead of dense (not readable by `indexed_gzip`). |
 | `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. |
 | `WithLiveCheckpointWindows(v)` | `true` | Fill `Checkpoint.Window`; turn off to skip the up-to-32 KiB copy per checkpoint. |
+| `WithUnsafeDecode(v)` | `false` | Skip bounds checks in the inner decode loops (~5-10% faster single-threaded). Not about trusting input: the loops stay in range for any input; this drops the runtime's guard against a decoder bug. |
 
 ## Raw DEFLATE streams
 

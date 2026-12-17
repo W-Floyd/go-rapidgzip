@@ -130,18 +130,18 @@ func TestDifferentialMatrix(t *testing.T) {
 
 		for _, ws := range workers {
 			for _, cs := range chunkSizes {
-				var opts []Option
-				if cs == 0 {
-					opts = nil // auto default
-				} else {
-					opts = []Option{WithChunkSize(cs)}
-				}
-				got, err := readWithWorkers(t, tc.comp, ws, opts...)
-				if err != nil {
-					t.Fatalf("%s w%d cs%d: %v", tc.name, ws, cs, err)
-				}
-				if !bytes.Equal(got, tc.want) {
-					t.Fatalf("%s w%d cs%d: mismatch got %d want %d", tc.name, ws, cs, len(got), len(tc.want))
+				for _, unchecked := range []bool{false, true} {
+					opts := []Option{WithUnsafeDecode(unchecked)}
+					if cs != 0 { // 0: auto default
+						opts = append(opts, WithChunkSize(cs))
+					}
+					got, err := readWithWorkers(t, tc.comp, ws, opts...)
+					if err != nil {
+						t.Fatalf("%s w%d cs%d unchecked=%v: %v", tc.name, ws, cs, unchecked, err)
+					}
+					if !bytes.Equal(got, tc.want) {
+						t.Fatalf("%s w%d cs%d unchecked=%v: mismatch got %d want %d", tc.name, ws, cs, unchecked, len(got), len(tc.want))
+					}
 				}
 			}
 		}

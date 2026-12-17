@@ -47,6 +47,7 @@ type options struct {
 	KeepIndex       bool
 	SparseWindows   bool
 	LiveCheckpoints LiveCheckpoint
+	UnsafeDecode    bool
 	// LiveCheckpointWindows fills Checkpoint.Window. Default true.
 	LiveCheckpointWindows bool
 
@@ -199,6 +200,13 @@ func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindow
 func WithLiveCheckpoints(fn LiveCheckpoint) Option {
 	return func(o *options) { o.LiveCheckpoints = fn }
 }
+
+// WithUnsafeDecode makes the inner decode loops skip Go's bounds checks,
+// for roughly 5-10% more throughput. Those loops keep every access in range
+// for any input, corrupt or not, so this does not depend on trusting the
+// input: it gives up the runtime's guard against a decoder bug, which would
+// then corrupt memory instead of panicking. Default false.
+func WithUnsafeDecode(v bool) Option { return func(o *options) { o.UnsafeDecode = v } }
 
 // WithLiveCheckpointWindows controls whether live checkpoints carry the
 // preceding window. Default true. Turning it off saves a copy of up to

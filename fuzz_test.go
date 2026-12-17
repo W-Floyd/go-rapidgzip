@@ -113,14 +113,23 @@ func FuzzReaderDecode(f *testing.F) {
 			defer r.Close()
 			return io.ReadAll(r)
 		}()
-		ours, ourErr := func() ([]byte, error) {
-			r, err := NewReaderWithOptions(bytes.NewReader(data), WithWorkers(2), WithChunkSize(64<<10))
+		decode := func(opts ...Option) ([]byte, error) {
+			r, err := NewReaderWithOptions(bytes.NewReader(data), append(opts, WithChunkSize(64<<10))...)
 			if err != nil {
 				return nil, err
 			}
 			defer r.Close()
 			return io.ReadAll(r)
-		}()
+		}
+		ours, ourErr := decode(WithWorkers(2))
+		// The unchecked loops must match the checked ones on any input.
+		for _, w := range []int{1, 2} {
+			want, wantErr := decode(WithWorkers(w))
+			got, gotErr := decode(WithWorkers(w), WithUnsafeDecode(true))
+			if !bytes.Equal(got, want) || (gotErr == nil) != (wantErr == nil) {
+				t.Fatalf("w%d unchecked: %d bytes, err %v; checked: %d bytes, err %v", w, len(got), gotErr, len(want), wantErr)
+			}
+		}
 		if stdErr == nil {
 			if ourErr != nil {
 				t.Fatalf("stdlib decoded %d bytes, ours failed: %v", len(std), ourErr)
