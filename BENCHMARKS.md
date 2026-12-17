@@ -93,12 +93,12 @@ Every section below is generated — do not edit by hand. Regenerate with:
 
 | ChunkSize | 1 worker | 2 workers | 4 workers | 8 workers |
 | --- | ---: | ---: | ---: | ---: |
-| 256 KiB | 451 | 328 | 655 | 1258 |
-| 512 KiB | 452 | 468 | 927 | 1737 |
-| 1 MiB | 454 | 607 | 1170 | 2107 |
-| 2 MiB | 451 | 681 | 1319 | 2257 |
-| 3 MiB | 452 | 717 | 1397 | 2415 |
-| 4 MiB | 451 | 732 | 1421 | 2522 |
+| 256 KiB | 457 | 330 | 659 | 1285 |
+| 512 KiB | 459 | 473 | 935 | 1790 |
+| 1 MiB | 460 | 613 | 1179 | 2183 |
+| 2 MiB | 461 | 688 | 1338 | 2343 |
+| 3 MiB | 460 | 728 | 1416 | 2551 |
+| 4 MiB | 461 | 746 | 1444 | 2591 |
 
 Smaller chunks make the compressed grid adapt faster (better parallelism at
 2 workers) but increase per-chunk scheduling and buffer overhead, so larger
@@ -111,10 +111,10 @@ path and is unaffected.
 
 | Workers | auto target | auto | 1 MiB | 4 MiB |
 | ---: | ---: | ---: | ---: | ---: |
-| 2 | 4 MiB | 749 | 606 | 741 |
-| 4 | 4 MiB | 1416 | 1169 | 1418 |
-| 8 | 4 MiB | 2540 | 2022 | 2330 |
-| 16 | 2 MiB | 3277 | 3087 | 3282 |
+| 2 | 4 MiB | 767 | 612 | 745 |
+| 4 | 4 MiB | 1434 | 1181 | 1433 |
+| 8 | 4 MiB | 2691 | 2177 | 2593 |
+| 16 | 2 MiB | 3708 | 3514 | 3610 |
 
 Auto-tune matches the better fixed size (within run noise) at every worker
 count on the realistic fixture; the resolved targets are: 2=4 MiB, 4=4 MiB, 8=4 MiB, 16=2 MiB.
