@@ -449,16 +449,17 @@ func (z *Reader) stopParallel() {
 // relies on the writer fast path. It does not change Read semantics.
 func (z *Reader) WriteTo(w io.Writer) (int64, error) {
 	var total int64
-	buf := make([]byte, 32*1024)
 	for {
-		n, err := z.Read(buf)
-		if n > 0 {
-			nw, werr := w.Write(buf[:n])
+		// ReadBuffer avoids copying whole chunks through a small staging
+		// buffer on the parallel and indexed paths.
+		data, err := z.ReadBuffer()
+		if len(data) > 0 {
+			nw, werr := w.Write(data)
 			total += int64(nw)
 			if werr != nil {
 				return total, werr
 			}
-			if nw != n {
+			if nw != len(data) {
 				return total, io.ErrShortWrite
 			}
 		}
