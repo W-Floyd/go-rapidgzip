@@ -77,6 +77,7 @@ Run `./scripts/update-benchmarks.sh` to regenerate this section.
 | BenchmarkKlauspostPGzipDecode | 7887683 | 1063.51 | 4275041 | 38 |
 | BenchmarkRapidgzipSequentialDecode | 17341863 | 483.72 | 7003497 | 328 |
 <!-- KLAUSPOST:END -->
+
 ## ChunkSize sweep (adaptive uncompressed target)
 
 Fixture: 1024 MiB `realistic` (`compress/gzip` default level, deflate block flush
