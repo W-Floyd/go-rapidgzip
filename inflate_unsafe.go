@@ -19,13 +19,18 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 	hist := dd.hist
 	wrPos := dd.wrPos
 	limit := len(hist) - fastDictSlack
-	for off+8 <= len(buf) && wrPos <= limit {
-		b |= uload64(buf, off) << nb
-		take := (63 - nb) >> 3
-		off += int(take)
-		nb += take * 8
 
-		e := hl.chunks[b&(huffmanNumChunks-1)]
+	var e uint32
+	pre := false
+	for off+8 <= len(buf) && wrPos <= limit {
+		if !pre {
+			b |= uload64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+		}
+		pre = false
 		if int32(e) < 0 {
 
 			ustore8(hist, wrPos, byte(e>>huffmanValueShift))
@@ -134,6 +139,14 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 			continue
 		}
 
+		if off+8 <= len(buf) {
+			b |= uload64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			pre = true
+		}
 		o := hist[:wrPos+fastDictSlack]
 		switch {
 		case dist >= 8:
@@ -183,6 +196,8 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 		last := bw.spans.spans[n-1]
 		spanEnd = int(last.dst + last.length)
 	}
+	var e uint32
+	pre := false
 	for off+8 <= len(buf) {
 		if cap(out)-len(out) < 2*258 || len(out) > bw.maxOut {
 			bw.out = out
@@ -192,12 +207,14 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 			bw.ensureCap(2 * 258)
 			out = bw.out
 		}
-		b |= uload64(buf, off) << nb
-		take := (63 - nb) >> 3
-		off += int(take)
-		nb += take * 8
-
-		e := hl.chunks[b&(huffmanNumChunks-1)]
+		if !pre {
+			b |= uload64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+		}
+		pre = false
 		if int32(e) < 0 {
 
 			out = append(out, byte(e>>huffmanValueShift))
@@ -290,6 +307,14 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 				spanEnd = int(last.dst + last.length)
 			}
 			continue
+		}
+		if off+8 <= len(buf) {
+			b |= uload64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			pre = true
 		}
 
 		o := out[:pos+fastDictSlack]

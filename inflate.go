@@ -957,6 +957,8 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 		last := bw.spans.spans[n-1]
 		spanEnd = int(last.dst + last.length)
 	}
+	var e uint32
+	pre := false
 	for off+8 <= len(buf) {
 		if cap(out)-len(out) < 2*258 || len(out) > bw.maxOut {
 			bw.out = out
@@ -966,12 +968,14 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			bw.ensureCap(2 * 258)
 			out = bw.out
 		}
-		b |= load64(buf, off) << nb
-		take := (63 - nb) >> 3
-		off += int(take)
-		nb += take * 8
-
-		e := hl.chunks[b&(huffmanNumChunks-1)]
+		if !pre {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+		}
+		pre = false
 		if int32(e) < 0 {
 			// Up to five root-table literals (<= 11 bits each) fit the
 			// refill: nb >= 56 here. The loop top leaves room for them.
@@ -1066,6 +1070,14 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			}
 			continue
 		}
+		if off+8 <= len(buf) {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			pre = true
+		}
 		// The loop top leaves 2*258 bytes of capacity, so word copies may
 		// spill past the match into unused capacity. This is
 		// lzCopy inlined by hand: the call costs ~10% on text.
@@ -1119,13 +1131,19 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	hist := dd.hist
 	wrPos := dd.wrPos
 	limit := len(hist) - fastDictSlack
+	// pre: a match's copy refilled and looked up the next entry, so its
+	// latency overlaps the copy.
+	var e uint32
+	pre := false
 	for off+8 <= len(buf) && wrPos <= limit {
-		b |= load64(buf, off) << nb
-		take := (63 - nb) >> 3
-		off += int(take)
-		nb += take * 8
-
-		e := hl.chunks[b&(huffmanNumChunks-1)]
+		if !pre {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+		}
+		pre = false
 		if int32(e) < 0 {
 			// Up to five root-table literals (<= 11 bits each) fit the
 			// refill: nb >= 56 here.
@@ -1237,6 +1255,14 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			continue
 		}
 		// lzCopy inlined by hand, as in fastBytes.
+		if off+8 <= len(buf) {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			pre = true
+		}
 		o := hist[:wrPos+fastDictSlack]
 		switch {
 		case dist >= 8:
