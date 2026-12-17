@@ -169,6 +169,50 @@ func TestParallelEquivalence(t *testing.T) {
 	}
 }
 
+// TestChunkUsableStoredCandidate verifies that a speculative chunk found a
+// few bits before the confirmed stored-block boundary (same LEN/NLEN byte)
+// is accepted instead of forcing a synchronous re-decode.
+func TestChunkUsableStoredCandidate(t *testing.T) {
+	ch := &chunk{startBit: 99, endBit: 200, firstStored: true}
+	if !chunkUsable(ch, 100) {
+		t.Fatal("stored candidate in same byte should be usable")
+	}
+	// Aligned LEN byte: ceil((99+3)/8) == ceil((100+3)/8) == 13.
+	if chunkUsable(ch, 102) {
+		t.Fatal("stored candidate whose LEN byte differs must be rejected")
+	}
+	if chunkUsable(&chunk{startBit: 99, endBit: 200}, 100) {
+		t.Fatal("non-stored candidate with different start must be rejected")
+	}
+	if chunkUsable(&chunk{startBit: 99, endBit: 200, firstStored: true, err: io.ErrUnexpectedEOF}, 100) {
+		t.Fatal("errored chunk must be rejected")
+	}
+	if !chunkUsable(&chunk{startBit: 100, endBit: 200}, 100) {
+		t.Fatal("exact start must be usable")
+	}
+}
+
+// TestParallelStoredBlocks exercises stored (NoCompression) blocks, where the
+// block finder can accept a bit position earlier in the same byte as the true
+// boundary. Every worker count must still deliver identical output.
+func TestParallelStoredBlocks(t *testing.T) {
+	var payload, comp []byte
+	for i := 0; i < 8; i++ {
+		p := makePayload(int64(30+i), 200_000)
+		payload = append(payload, p...)
+		comp = append(comp, gz(t, p, stdgzip.NoCompression)...)
+	}
+	for _, workers := range []int{1, 2, 4, 8} {
+		got, err := readWithWorkers(t, comp, workers, WithChunkSize(64<<10))
+		if err != nil {
+			t.Fatalf("workers %d: %v", workers, err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("workers %d: mismatch got %d want %d", workers, len(got), len(payload))
+		}
+	}
+}
+
 func TestParallelMultistream(t *testing.T) {
 	var comp []byte
 	var payload []byte

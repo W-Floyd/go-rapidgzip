@@ -313,8 +313,26 @@ func (d *parDecoder) scheduleBGZF() {
 	}
 }
 
-// acquireChunk returns a chunk whose startBit == d.curBit, using a completed
-// speculative task when one lines up, or a synchronous decode otherwise.
+// chunkUsable reports whether a speculative chunk decoded starting at the
+// confirmed boundary curBit. A candidate found by header scanning can land a
+// few bits earlier in the same byte as a stored deflate block: the 3-bit
+// header plus byte alignment jumps to the same LEN/NLEN byte, so the decoded
+// output and end boundary are identical.
+func chunkUsable(ch *chunk, curBit int64) bool {
+	if ch == nil || ch.err != nil {
+		return false
+	}
+	if ch.startBit == curBit {
+		return true
+	}
+	if !ch.firstStored || ch.startBit > curBit || curBit-ch.startBit >= 8 {
+		return false
+	}
+	return (ch.startBit+3+7)>>3 == (curBit+3+7)>>3
+}
+
+// acquireChunk returns a chunk for d.curBit, using a completed speculative
+// task when it lines up, or a synchronous decode otherwise.
 func (d *parDecoder) acquireChunk() (*chunk, error) {
 	g := d.curGrid
 	t := d.pendingTasks[g]
@@ -322,11 +340,12 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 	if t != nil {
 		<-t.done
 		delete(d.pendingTasks, g)
-		// A speculative chunk is usable only when it started at the exact
-		// confirmed bit position and decoded cleanly. Otherwise (false-
-		// positive candidate or speculative error such as a bogus stored
-		// block tripping the bomb guard), fall back to a synchronous decode.
-		if t.ch != nil && t.ch.startBit == d.curBit && t.ch.err == nil {
+		// A speculative chunk is usable only when it started at the confirmed
+		// bit position (or equivalent stored-block candidate) and decoded
+		// cleanly. Otherwise (false-positive candidate or speculative error
+		// such as a bogus stored block tripping the bomb guard), fall back to
+		// a synchronous decode.
+		if chunkUsable(t.ch, d.curBit) {
 			ch = t.ch
 		}
 	}
@@ -606,7 +625,7 @@ func (d *parDecoder) next() ([]byte, error) {
 				usable := false
 				select {
 				case <-t.done:
-					usable = t.ch != nil && t.ch.startBit == d.curBit && t.ch.err == nil
+					usable = chunkUsable(t.ch, d.curBit)
 				default:
 				}
 				if !usable {

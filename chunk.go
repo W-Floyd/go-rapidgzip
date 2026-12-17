@@ -17,12 +17,13 @@ type blockMark struct {
 // chunk is the result of speculatively decoding a segment of a deflate
 // stream starting at a candidate block boundary.
 type chunk struct {
-	startBit int64 // absolute bit position of first decoded block
-	endBit   int64 // absolute bit position of block boundary after last block
-	final    bool  // segment ended at a deflate final block
-	markers  *markerBuffer
-	marks    []blockMark
-	err      error
+	startBit    int64 // absolute bit position of first decoded block
+	endBit      int64 // absolute bit position of block boundary after last block
+	final       bool  // segment ended at a deflate final block
+	firstStored bool  // first block is a non-final stored block (btype=0)
+	markers     *markerBuffer
+	marks       []blockMark
+	err         error
 }
 
 // boundedReaderAt restricts reads to offsets below end.
@@ -55,6 +56,12 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // index checkpoint capture.
 func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool) *chunk {
 	ch := &chunk{startBit: startBit, markers: newMarkerBuffer(64 << 10)}
+	{
+		var b [1]byte
+		if n, err := ra.ReadAt(b[:], startBit>>3); n == 1 && err == nil {
+			ch.firstStored = (uint32(b[0])>>uint(startBit&7))&6 == 0
+		}
+	}
 	inf := &inflater{
 		br:     newBitReader(ra, size, startBit),
 		marker: ch.markers,
