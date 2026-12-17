@@ -114,10 +114,15 @@ start = "<!-- KLAUSPOST:START"
 end = "<!-- KLAUSPOST:END -->"
 i = text.find(start)
 j = text.find(end)
+body = generated.rstrip("\n")
 if i >= 0 and j >= i:
-    text = text[:i] + generated.rstrip("\n") + "\n" + text[j + len(end):].lstrip("\n")
+    prefix = text[:i].rstrip("\n")
+    suffix = text[j + len(end):].lstrip("\n")
+    text = (prefix + "\n\n" if prefix else "") + body + "\n"
+    if suffix:
+        text += "\n" + suffix
 else:
-    text = text.rstrip("\n") + "\n\n" + generated.rstrip("\n") + "\n"
+    text = text.rstrip("\n") + "\n\n" + body + "\n"
 path.write_text(text)
 PY
 

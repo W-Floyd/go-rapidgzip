@@ -82,7 +82,12 @@ j = text.find(end)
 if i < 0 or j < 0 or j < i:
     print("BENCHMARKS.md has no generated markers", file=sys.stderr)
     sys.exit(1)
-text = text[:i] + generated.rstrip("\n") + "\n" + text[j + len(end):]
+prefix = text[:i].rstrip("\n")
+suffix = text[j + len(end):].lstrip("\n")
+body = generated.rstrip("\n")
+text = (prefix + "\n\n" if prefix else "") + body + "\n"
+if suffix:
+    text += "\n" + suffix
 path.write_text(text)
 PY
 
