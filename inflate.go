@@ -944,7 +944,8 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			continue
 		}
 		// The loop top leaves 2*258 bytes of capacity, so word copies may
-		// spill up to 7 bytes past the match into unused capacity.
+		// spill up to 7 bytes past the match into unused capacity. This is
+		// lzCopy inlined by hand: the call costs ~10% on text.
 		o := out[:pos+length+8]
 		out = out[:pos+length]
 		switch {
@@ -1101,3 +1102,25 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 }
 
 var errCorrupt = errors.New("corrupt")
+
+// lzCopy performs the LZ77 copy o[pos:pos+length] = o[src:...] (src < pos,
+// overlap allowed). It may write up to 7 bytes past pos+length, so
+// len(o) >= pos+length+8.
+func lzCopy(o []byte, pos, src, length int) {
+	switch dist := pos - src; {
+	case dist >= 8:
+		for i := 0; i < length; i += 8 {
+			binary.LittleEndian.PutUint64(o[pos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+		}
+	case dist == 1:
+		w := uint64(o[src]) * 0x0101010101010101
+		for i := 0; i < length; i += 8 {
+			binary.LittleEndian.PutUint64(o[pos+i:], w)
+		}
+	default:
+		end := pos + length
+		for filled := copy(o[pos:end], o[src:pos]); filled < length; {
+			filled += copy(o[pos+filled:end], o[pos:pos+filled])
+		}
+	}
+}

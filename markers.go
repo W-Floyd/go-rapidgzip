@@ -183,20 +183,13 @@ func (b *byteWriter) copyMatch(dist, length int) error {
 	if length == 0 {
 		return nil
 	}
-	b.ensureCap(length)
+	b.ensureCap(length + 8)
 	srcStart := n - dist
 	if b.overlapsSpans(srcStart) {
 		b.spans.add(markerSpan{dst: int32(n), src: int32(srcStart), length: int32(length)})
 	}
-	base := n
-	b.out = b.out[:base+length]
-	dst := b.out[base : base+length]
-	// Copy the available source prefix, then double to handle overlapping
-	// matches (dist < length).
-	filled := copy(dst, b.out[srcStart:base])
-	for filled < length {
-		filled += copy(dst[filled:], dst[:filled])
-	}
+	lzCopy(b.out[:n+length+8], n, srcStart, length)
+	b.out = b.out[:n+length]
 	return nil
 }
 
