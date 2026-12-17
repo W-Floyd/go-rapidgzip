@@ -132,11 +132,12 @@ so the root module stays dependency-free.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the current Apple M4 Max numbers:
 the Go suite uses an 8 MiB mixed payload, and the rapidgzip / Klaus Post
-comparisons use a 64 MiB mixed payload with deflate block flushes every 64 KiB.
+comparisons use a 1024 MiB realistic payload with deflate block flushes every
+64 KiB.
 
-On that 64 MiB fixture the in-process library reaches ~455 MB/s at 1 worker,
-~1183 MB/s at 4 workers and ~1732 MB/s at 8 workers (CLI: ~403 MB/s at 1
-worker, scaling to ~911 MB/s at 4 and ~1256 MB/s at 8).
+On that 1024 MiB fixture the in-process library reaches ~491 MB/s at 1 worker,
+~1165 MB/s at 4 workers and ~2175 MB/s at 8 workers (CLI: ~453 MB/s at 1
+worker, scaling to ~1101 MB/s at 4 and ~2028 MB/s at 8).
 
 \* Go's default compressor emits very large single deflate blocks for the
 8 MiB synthetic payload, limiting splittable parallelism; inputs with more
