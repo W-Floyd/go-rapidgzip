@@ -433,30 +433,32 @@ func TestParallelReadChunkingAndWriteTo(t *testing.T) {
 	}
 }
 
-func TestParallelResetAndClose(t *testing.T) {
+func TestResetAndClose(t *testing.T) {
 	p1 := makePayload(1, 400_000)
 	p2 := makePayload(2, 600_000)
 	c1 := gz(t, p1, stdgzip.DefaultCompression)
 	c2 := gz(t, p2, stdgzip.DefaultCompression)
-	z, err := NewReaderWithOptions(bytes.NewReader(c1), WithWorkers(4), WithChunkSize(128<<10))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := z.Reset(bytes.NewReader(c2)); err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(z)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, p2) {
-		t.Fatal("reset mismatch")
-	}
-	if err := z.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := z.Close(); err != nil {
-		t.Fatal(err)
+	for _, workers := range []int{1, 4} {
+		z, err := NewReaderWithOptions(bytes.NewReader(c1), WithWorkers(workers), WithChunkSize(128<<10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Reset(bytes.NewReader(c2)); err != nil {
+			t.Fatalf("w%d: %v", workers, err)
+		}
+		got, err := io.ReadAll(z)
+		if err != nil {
+			t.Fatalf("w%d: %v", workers, err)
+		}
+		if !bytes.Equal(got, p2) {
+			t.Fatalf("w%d: reset mismatch", workers)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

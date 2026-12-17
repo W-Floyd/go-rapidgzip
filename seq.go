@@ -13,6 +13,7 @@ import (
 type pushbackReader struct {
 	r   io.Reader
 	buf []byte
+	off int64 // bytes consumed net of unread
 }
 
 func newPushbackReader(r io.Reader) *pushbackReader {
@@ -26,24 +27,33 @@ func (p *pushbackReader) Read(b []byte) (int, error) {
 	if len(p.buf) > 0 {
 		n := copy(b, p.buf)
 		p.buf = p.buf[n:]
+		p.off += int64(n)
 		return n, nil
 	}
-	return p.r.Read(b)
+	n, err := p.r.Read(b)
+	p.off += int64(n)
+	return n, err
 }
 
 func (p *pushbackReader) ReadByte() (byte, error) {
 	if len(p.buf) > 0 {
 		c := p.buf[0]
 		p.buf = p.buf[1:]
+		p.off++
 		return c, nil
 	}
 	if br, ok := p.r.(io.ByteReader); ok {
-		return br.ReadByte()
+		c, err := br.ReadByte()
+		if err == nil {
+			p.off++
+		}
+		return c, err
 	}
 	var b [1]byte
 	if _, err := io.ReadFull(p.r, b[:]); err != nil {
 		return 0, err
 	}
+	p.off++
 	return b[0], nil
 }
 
@@ -51,6 +61,7 @@ func (p *pushbackReader) unread(b []byte) {
 	if len(b) == 0 {
 		return
 	}
+	p.off -= int64(len(b))
 	if len(p.buf) == 0 {
 		p.buf = b
 		return
@@ -182,6 +193,11 @@ func newSeqDecoder(pb *pushbackReader) *seqDecoder {
 
 func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 	_ = dict
+	if pb, ok := r.(*pushbackReader); ok {
+		// Trailer bytes read ahead must go back to this source, not the
+		// one from a previous Reset.
+		d.pb = pb
+	}
 	d.adapter = newSeqReaderAt(r)
 	d.chunks = d.chunks[:0]
 	d.head = 0
@@ -303,6 +319,9 @@ func (d *seqDecoder) advance() {
 		d.head = 0
 	}
 }
+
+// endBit is the bit offset, from the last Reset, just past the final block.
+func (d *seqDecoder) endBit() int64 { return d.inf.br.bitPos }
 
 func (d *seqDecoder) Close() error {
 	if d.err != nil && !errors.Is(d.err, io.EOF) {

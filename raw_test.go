@@ -3,6 +3,7 @@ package gzip
 import (
 	"bytes"
 	"compress/flate"
+	stdgzip "compress/gzip"
 	"errors"
 	"io"
 	"testing"
@@ -85,25 +86,69 @@ func TestRawReaderTruncatedReturnsError(t *testing.T) {
 	}
 }
 
-func TestRawReaderTrailingBytesIgnored(t *testing.T) {
+// TestStreamEndWithTrailingBytes checks that bytes after the stream are
+// ignored and that StreamEnd reports where the stream really ended.
+func TestStreamEndWithTrailingBytes(t *testing.T) {
 	payload := makePayload(703, 600000)
-	comp := deflateBytes(t, payload)
-	trailing := make([]byte, 100)
-	for i := range trailing {
-		trailing[i] = byte(i*7 + 1)
-	}
-	full := append(append([]byte(nil), comp...), trailing...)
-	r, err := NewRawReader(bytes.NewReader(full), WithWorkers(4))
-	if err != nil {
-		t.Fatalf("NewRawReader: %v", err)
-	}
-	defer r.Close()
-	got, rerr := io.ReadAll(r)
-	if rerr != nil {
-		t.Fatalf("ReadAll: %v", rerr)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatalf("output mismatch: got %d bytes, want %d", len(got), len(payload))
+	rawComp := deflateBytes(t, payload)
+	gzComp := gz(t, payload, stdgzip.DefaultCompression)
+	for _, junk := range []int{0, 1, 100} {
+		trailing := make([]byte, junk)
+		for i := range trailing {
+			trailing[i] = byte(i*7 + 1)
+		}
+		for _, tc := range []struct {
+			name string
+			comp []byte
+			open func(full []byte, opts ...Option) (*Reader, error)
+		}{
+			{"raw-at", rawComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewRawReaderAt(bytes.NewReader(full), int64(len(full)), opts...)
+			}},
+			{"raw-at-checkpoints", rawComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewRawReaderAt(bytes.NewReader(full), int64(len(full)), append(opts, WithLiveCheckpoints(func(Checkpoint) {}))...)
+			}},
+			{"gzip-at-checkpoints", gzComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewReaderAt(bytes.NewReader(full), int64(len(full)), append(opts, WithMultistream(false), WithLiveCheckpoints(func(Checkpoint) {}))...)
+			}},
+			{"raw-stream", rawComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewRawReader(readerOnly{bytes.NewReader(full)}, opts...)
+			}},
+			{"gzip-at", gzComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewReaderAt(bytes.NewReader(full), int64(len(full)), append(opts, WithMultistream(false))...)
+			}},
+			{"gzip-stream", gzComp, func(full []byte, opts ...Option) (*Reader, error) {
+				return NewReaderWithOptions(readerOnly{bytes.NewReader(full)}, append(opts, WithMultistream(false))...)
+			}},
+		} {
+			full := append(append([]byte(nil), tc.comp...), trailing...)
+			var ends []int64
+			for _, workers := range []int{1, 4} {
+				r, err := tc.open(full, WithWorkers(workers))
+				if err != nil {
+					t.Fatalf("%s junk=%d w%d: %v", tc.name, junk, workers, err)
+				}
+				if _, ok := r.StreamEnd(); ok {
+					t.Fatalf("%s junk=%d w%d: StreamEnd known before EOF", tc.name, junk, workers)
+				}
+				got, rerr := io.ReadAll(r)
+				if rerr != nil {
+					t.Fatalf("%s junk=%d w%d: ReadAll: %v", tc.name, junk, workers, rerr)
+				}
+				if !bytes.Equal(got, payload) {
+					t.Fatalf("%s junk=%d w%d: output mismatch: got %d bytes, want %d", tc.name, junk, workers, len(got), len(payload))
+				}
+				end, ok := r.StreamEnd()
+				if !ok || (end+7)/8 != int64(len(tc.comp)) {
+					t.Fatalf("%s junk=%d w%d: StreamEnd = %d, %v; want byte %d", tc.name, junk, workers, end, ok, len(tc.comp))
+				}
+				ends = append(ends, end)
+				r.Close()
+			}
+			if ends[0] != ends[1] {
+				t.Errorf("%s junk=%d: StreamEnd differs by path: %v", tc.name, junk, ends)
+			}
+		}
 	}
 }
 

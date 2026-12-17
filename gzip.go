@@ -1,8 +1,6 @@
 package gzip
 
 import (
-	"bufio"
-	"compress/flate"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -64,6 +62,9 @@ type decoder interface {
 	// is valid until the next call on the decoder.
 	ReadBuffer() ([]byte, error)
 	setMultistream(bool)
+	// end returns the bit just past the stream's data once the decoder has
+	// returned io.EOF.
+	end() int64
 }
 
 // Reader reads uncompressed data from a gzip-format stream.
@@ -230,6 +231,18 @@ func (z *Reader) ReadBuffer() ([]byte, error) {
 	return nil, err
 }
 
+// StreamEnd returns the compressed position, in bits from the start of the
+// input, just past the decoded data: the end of the final deflate block of a
+// raw stream, or of the last gzip member's trailer. ok is false until Read
+// or ReadBuffer has returned io.EOF. Any input after it was not decoded; a
+// raw stream that fills its input exactly ends at (8*size-7) or later.
+func (z *Reader) StreamEnd() (bit int64, ok bool) {
+	if !z.eof || z.closed {
+		return 0, false
+	}
+	return z.dec.end(), true
+}
+
 // Close closes the Reader. It does not close the underlying reader.
 // In order for the GZIP checksum to be verified, the reader must be fully
 // consumed until the io.EOF.
@@ -269,36 +282,34 @@ func (z *Reader) WriteTo(w io.Writer) (int64, error) {
 }
 
 // seqReader is the single-threaded decode path: compress/gzip's Reader
-// logic over the in-house sequential inflater, or a bare flate reader for
-// raw DEFLATE.
+// logic over the in-house sequential inflater, which also decodes raw
+// DEFLATE.
 type seqReader struct {
-	r            flateReader
-	decompressor io.ReadCloser
-	digest       uint32 // CRC-32, IEEE polynomial (section 8)
-	size         uint32 // Uncompressed size (section 2.3.1)
-	buf          [512]byte
-	err          error
-	multistream  bool
-	raw          bool
-	chunk        []byte // ReadBuffer staging
+	r           *pushbackReader
+	dec         *seqDecoder
+	digest      uint32 // CRC-32, IEEE polynomial (section 8)
+	size        uint32 // Uncompressed size (section 2.3.1)
+	buf         [512]byte
+	err         error
+	multistream bool
+	raw         bool
+	endBit      int64  // set at io.EOF: just past the stream's data
+	chunk       []byte // ReadBuffer staging
 }
 
 // reset prepares s to decode r and returns the first member's header.
 func (s *seqReader) reset(r io.Reader, opts options) (Header, error) {
 	*s = seqReader{
-		decompressor: s.decompressor,
-		chunk:        s.chunk,
-		multistream:  opts.Multistream,
-		raw:          opts.raw,
-	}
-	if rr, ok := r.(flateReader); ok {
-		s.r = newPushbackReader(rr)
-	} else {
-		s.r = newPushbackReader(bufio.NewReader(r))
+		r:           newPushbackReader(r),
+		dec:         s.dec,
+		chunk:       s.chunk,
+		multistream: opts.Multistream,
+		raw:         opts.raw,
+		endBit:      -1,
 	}
 	if s.raw {
-		s.decompressor = flate.NewReader(s.r)
-		return Header{}, nil
+		s.err = s.resetInflater()
+		return Header{}, s.err
 	}
 	var hdr Header
 	hdr, s.err = s.readHeader()
@@ -306,6 +317,17 @@ func (s *seqReader) reset(r io.Reader, opts options) (Header, error) {
 }
 
 func (s *seqReader) setMultistream(ok bool) { s.multistream = ok }
+
+func (s *seqReader) end() int64 { return s.endBit }
+
+// resetInflater starts a deflate stream at the reader's current position.
+func (s *seqReader) resetInflater() error {
+	if s.dec == nil {
+		s.dec = newSeqDecoder(s.r)
+		return s.dec.err
+	}
+	return s.dec.Reset(s.r, nil)
+}
 
 func (s *seqReader) readString() (string, error) {
 	var err error
@@ -388,19 +410,7 @@ func (s *seqReader) readHeader() (hdr Header, err error) {
 	}
 
 	s.digest = 0
-	if s.decompressor == nil {
-		pb, ok := s.r.(*pushbackReader)
-		if !ok {
-			pb = newPushbackReader(s.r)
-			s.r = pb
-		}
-		s.decompressor = newSeqDecoder(pb)
-	} else if rr, ok := s.decompressor.(flate.Resetter); ok {
-		if err := rr.Reset(s.r, nil); err != nil {
-			return hdr, err
-		}
-	}
-	return hdr, nil
+	return hdr, s.resetInflater()
 }
 
 func (s *seqReader) Read(p []byte) (n int, err error) {
@@ -408,12 +418,15 @@ func (s *seqReader) Read(p []byte) (n int, err error) {
 		return 0, s.err
 	}
 	if s.raw {
-		n, s.err = s.decompressor.Read(p)
+		n, s.err = s.dec.Read(p)
+		if s.err == io.EOF {
+			s.endBit = s.dec.endBit()
+		}
 		return n, s.err
 	}
 
 	for n == 0 {
-		n, s.err = s.decompressor.Read(p)
+		n, s.err = s.dec.Read(p)
 		s.digest = crc32.Update(s.digest, crc32.IEEETable, p[:n])
 		s.size += uint32(n)
 		if s.err != io.EOF {
@@ -433,13 +446,17 @@ func (s *seqReader) Read(p []byte) (n int, err error) {
 		}
 		s.digest, s.size = 0, 0
 
+		end := s.r.off * 8
 		if !s.multistream {
-			s.err = io.EOF
+			s.endBit, s.err = end, io.EOF
 			return n, io.EOF
 		}
 		s.err = nil
 
 		if _, s.err = s.readHeader(); s.err != nil {
+			if s.err == io.EOF {
+				s.endBit = end
+			}
 			return n, s.err
 		}
 	}
@@ -459,8 +476,8 @@ func (s *seqReader) ReadBuffer() ([]byte, error) {
 }
 
 func (s *seqReader) Close() error {
-	if s.decompressor == nil {
+	if s.dec == nil {
 		return nil
 	}
-	return s.decompressor.Close()
+	return s.dec.Close()
 }

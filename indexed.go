@@ -137,34 +137,45 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 
 // endMember checks the trailer of the gzip member whose final deflate block
 // ends at endBit, then finds the next member when multistream is set. It
-// returns the next member's deflate start bit, or -1 at end of stream.
-// verify compares the trailer against crc and isize.
-func endMember(ra io.ReaderAt, size, endBit int64, verify bool, crc, isize uint32, multistream bool) (int64, error) {
+// returns the next member's deflate start bit, or -1 at end of stream, and
+// the bit just past the trailer. verify compares the trailer against crc and
+// isize.
+func endMember(ra io.ReaderAt, size, endBit int64, verify bool, crc, isize uint32, multistream bool) (next, trailerEnd int64, err error) {
 	footerOff := (endBit + 7) / 8
-	if size >= 0 && footerOff+8 > size {
-		return 0, io.ErrUnexpectedEOF
+	if err := readTrailer(ra, size, footerOff, verify, crc, isize); err != nil {
+		return 0, 0, err
 	}
-	var foot [8]byte
-	if n, err := ra.ReadAt(foot[:], footerOff); n < len(foot) {
-		if err != nil && !errors.Is(err, io.EOF) {
-			return 0, err
-		}
-		return 0, io.ErrUnexpectedEOF
-	}
-	if verify && (le.Uint32(foot[0:4]) != crc || le.Uint32(foot[4:8]) != isize) {
-		return 0, ErrChecksum
-	}
+	trailerEnd = (footerOff + 8) * 8
 	if !multistream {
-		return -1, nil
+		return -1, trailerEnd, nil
 	}
 	_, deflateOff, err := parseMemberHeader(ra, size, footerOff+8)
 	if errors.Is(err, io.EOF) {
-		return -1, nil
+		return -1, trailerEnd, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return deflateOff * 8, nil
+	return deflateOff * 8, trailerEnd, nil
+}
+
+// readTrailer reads the 8-byte gzip trailer at off and, when verify is set,
+// checks it against crc and isize.
+func readTrailer(ra io.ReaderAt, size, off int64, verify bool, crc, isize uint32) error {
+	if size >= 0 && off+8 > size {
+		return io.ErrUnexpectedEOF
+	}
+	var foot [8]byte
+	if n, err := ra.ReadAt(foot[:], off); n < len(foot) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
+	if verify && (le.Uint32(foot[0:4]) != crc || le.Uint32(foot[4:8]) != isize) {
+		return ErrChecksum
+	}
+	return nil
 }
 
 // bitOff converts an absolute bit offset into the GZIDX byte/bits pair:
@@ -207,6 +218,7 @@ type indexedDecoder struct {
 	pending     []byte
 	decodedPos  int64 // absolute uncompressed offset after all decoded bytes
 	finished    bool
+	endBit      int64 // set when finished: just past the stream's data
 	err         error
 	memberCrc   uint32
 	memberSize  uint32
@@ -278,9 +290,9 @@ func (d *indexedDecoder) pump() error {
 // gzip member, if any.
 func (d *indexedDecoder) finishMember() error {
 	if d.opts.raw {
-		return d.finish()
+		return d.finish(d.inf.br.bitPos)
 	}
-	next, err := endMember(d.ra, d.size, d.inf.br.bitPos, d.verifyCRC, d.memberCrc, d.memberSize, d.multistream)
+	next, end, err := endMember(d.ra, d.size, d.inf.br.bitPos, d.verifyCRC, d.memberCrc, d.memberSize, d.multistream)
 	if err != nil {
 		return err
 	}
@@ -289,7 +301,7 @@ func (d *indexedDecoder) finishMember() error {
 	d.verifyCRC = d.opts.VerifyCRC
 	d.memberCrc, d.memberSize = 0, 0
 	if next < 0 {
-		return d.finish()
+		return d.finish(end)
 	}
 	d.cp.member(next, d.decodedPos)
 	inf, err := newInflater(d.ra, d.size, next, nil, d.opts.WindowSize, d.sink)
@@ -300,13 +312,16 @@ func (d *indexedDecoder) finishMember() error {
 	return nil
 }
 
-func (d *indexedDecoder) finish() error {
+func (d *indexedDecoder) finish(endBit int64) error {
 	d.finished = true
+	d.endBit = endBit
 	d.cp.finish(d.decodedPos)
 	return nil
 }
 
 func (d *indexedDecoder) setMultistream(v bool) { d.multistream = v }
+
+func (d *indexedDecoder) end() int64 { return d.endBit }
 
 // Close is a no-op: the decoder owns no goroutines.
 func (d *indexedDecoder) Close() error { return nil }

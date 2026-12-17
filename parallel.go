@@ -55,6 +55,7 @@ type parDecoder struct {
 	serialScratch decodeScratch
 
 	finished     bool
+	endBit       int64 // set when finished: just past the stream's data
 	fatal        error
 	deflateBit   int64
 	memberStart  int64 // absolute uncompressed offset of current member
@@ -653,23 +654,24 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	return out, nil
 }
 
-func (d *parDecoder) finish() error {
+func (d *parDecoder) finish(endBit int64) error {
 	d.finished = true
+	d.endBit = endBit
 	d.cp.finish(d.curUnc)
 	return nil
 }
 
 func (d *parDecoder) finishMember() error {
 	if d.opts.raw {
-		return d.finish()
+		return d.finish(d.curBit)
 	}
-	next, err := endMember(d.ra, d.size, d.curBit, d.verifyCRC, d.memberCrc, d.memberSize, d.ms)
+	next, end, err := endMember(d.ra, d.size, d.curBit, d.verifyCRC, d.memberCrc, d.memberSize, d.ms)
 	if err != nil {
 		return err
 	}
 	d.memberCrc, d.memberSize = 0, 0
 	if next < 0 {
-		return d.finish()
+		return d.finish(end)
 	}
 	for _, t := range d.pendingTasks {
 		t.cancelled.Store(true)
@@ -698,14 +700,8 @@ func (d *parDecoder) finishBGZFBlock() error {
 		if b.blockEnd-8 != (d.curBit+7)/8 {
 			return fmt.Errorf("%w: BGZF block %d ended at %d, want %d", ErrCorrupt, d.curGrid, (d.curBit+7)/8, b.blockEnd-8)
 		}
-		if d.verifyCRC {
-			var foot [8]byte
-			if _, err := d.ra.ReadAt(foot[:], b.blockEnd-8); err != nil {
-				return io.ErrUnexpectedEOF
-			}
-			if le.Uint32(foot[0:4]) != d.memberCrc || le.Uint32(foot[4:8]) != d.memberSize {
-				return ErrChecksum
-			}
+		if err := readTrailer(d.ra, d.size, b.blockEnd-8, d.verifyCRC, d.memberCrc, d.memberSize); err != nil {
+			return err
 		}
 	}
 	d.curGrid++
@@ -714,7 +710,7 @@ func (d *parDecoder) finishBGZFBlock() error {
 	}
 	d.pendingTasks = make(map[int]*parTask)
 	if !d.ms || d.curGrid >= len(d.blocks) {
-		return d.finish()
+		return d.finish(d.blocks[d.curGrid-1].blockEnd * 8)
 	}
 	b := d.blocks[d.curGrid]
 	d.curUnc = b.uncmp
@@ -823,6 +819,8 @@ func newParallelReader(ra io.ReaderAt, base, end int64, opts options, ix *Index)
 	}
 	return &parallelReader{dec: dec, hdr: hdr}, nil
 }
+
+func (p *parallelReader) end() int64 { return p.dec.endBit }
 
 func (p *parallelReader) setMultistream(v bool) {
 	if p.dec != nil {

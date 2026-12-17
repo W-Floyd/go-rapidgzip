@@ -127,9 +127,11 @@ func TestReadAfterClose(t *testing.T) {
 	rawComp := deflateBytes(t, payload)
 	for _, workers := range []int{1, 4} {
 		for name, open := range map[string]func() (*Reader, error){
-			"gzip":        func() (*Reader, error) { return NewReaderWithOptions(bytes.NewReader(gzComp), WithWorkers(workers)) },
-			"gzip-stream": func() (*Reader, error) { return NewReaderWithOptions(readerOnly{bytes.NewReader(gzComp)}, WithWorkers(workers)) },
-			"raw":         func() (*Reader, error) { return NewRawReader(bytes.NewReader(rawComp), WithWorkers(workers)) },
+			"gzip": func() (*Reader, error) { return NewReaderWithOptions(bytes.NewReader(gzComp), WithWorkers(workers)) },
+			"gzip-stream": func() (*Reader, error) {
+				return NewReaderWithOptions(readerOnly{bytes.NewReader(gzComp)}, WithWorkers(workers))
+			},
+			"raw": func() (*Reader, error) { return NewRawReader(bytes.NewReader(rawComp), WithWorkers(workers)) },
 		} {
 			r, err := open()
 			if err != nil {
