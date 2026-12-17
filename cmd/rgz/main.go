@@ -97,18 +97,16 @@ func decodeTo(args []string, defOut io.Writer, _ string) error {
 		return err
 	}
 	defer r.Close()
-	var w io.Writer = defOut
-	var outf *os.File
-	if *outPath != "-" {
-		outf, err = os.Create(*outPath)
-		if err != nil {
-			return err
-		}
-		defer outf.Close()
-		w = outf
+	if *outPath == "-" {
+		_, err = io.Copy(defOut, r)
+		return err
 	}
-	_, err = io.Copy(w, r)
-	return err
+	outf, err := os.Create(*outPath)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(outf, r)
+	return errors.Join(err, outf.Close())
 }
 
 func runIndex(args []string) error {
@@ -224,11 +222,11 @@ func runInfo(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("header: name=%q comment=%q os=%d\n", r.Header.Name, r.Header.Comment, r.Header.OS)
+	fmt.Printf("header: name=%q comment=%q os=%d\n", r.Name, r.Comment, r.OS)
 	// Read just a little to report the first block's bytes.
 	tmp := make([]byte, 64)
 	n, _ := r.Read(tmp)
-	r.Close()
+	_ = r.Close() // partial read; nothing to verify
 	fmt.Printf("first_read: %d\n", n)
 	ixPath := ""
 	if len(args) > 1 {
@@ -271,7 +269,9 @@ func runBench(args []string) error {
 		return err
 	}
 	n, err := io.Copy(io.Discard, r)
-	r.Close()
+	if cerr := r.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return err
 	}

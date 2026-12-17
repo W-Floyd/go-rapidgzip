@@ -202,8 +202,8 @@ func (ix *Index) WriteFile(path string) error {
 	}
 	tmpName := tmp.Name()
 	defer func() {
-		tmp.Close()
-		os.Remove(tmpName)
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
 	}()
 	if _, err := ix.WriteTo(tmp); err != nil {
 		return err

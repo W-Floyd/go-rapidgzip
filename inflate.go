@@ -63,7 +63,7 @@ func (h *huffmanDecoder) init(lengths []int) bool {
 		nextcode[i] = code
 		code += count[i]
 	}
-	if code != 1<<uint(max) && !(code == 1 && max == 1) {
+	if code != 1<<uint(max) && (code != 1 || max != 1) {
 		return false
 	}
 	h.min = min

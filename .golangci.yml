@@ -1,0 +1,10 @@
+version: "2"
+linters:
+  exclusions:
+    rules:
+      # Unchecked Close in tests and on deferred read-side closes is
+      # deliberate; write paths must check Close explicitly.
+      - path: _test\.go
+        linters: [errcheck]
+      - source: '^\s*defer \w+(\.\w+)*\.Close\(\)$'
+        linters: [errcheck]

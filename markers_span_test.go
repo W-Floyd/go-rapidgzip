@@ -83,7 +83,7 @@ func TestParallelSpansDifferential(t *testing.T) {
 
 func makeTextPayload(seed int64, n int) []byte {
 	out := make([]byte, 0, n)
-	var x uint32 = uint32(seed)*2654435761 + 1
+	x := uint32(seed)*2654435761 + 1
 	words := []string{"the", "quick", "brown", "fox", "jumps", "over", "lazy", "dog"}
 	for len(out) < n {
 		x = x*1664525 + 1013904223
@@ -100,7 +100,7 @@ func makeTextPayload(seed int64, n int) []byte {
 
 func makeRealisticPayload(seed int64, n int) []byte {
 	out := make([]byte, 0, n)
-	var x uint32 = uint32(seed)*2246822519 + 7
+	x := uint32(seed)*2246822519 + 7
 	for len(out) < n {
 		x = x*1664525 + 1013904223
 		switch x & 3 {

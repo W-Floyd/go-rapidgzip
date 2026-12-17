@@ -45,7 +45,7 @@ func compressWindow(w []byte) []byte {
 		return nil
 	}
 	if _, err := fw.Write(w); err != nil {
-		fw.Close()
+		_ = fw.Close()
 		return nil
 	}
 	if err := fw.Close(); err != nil {
@@ -99,10 +99,10 @@ func decompressWindow(b []byte, windowSize int) ([]byte, error) {
 		fr := flate.NewReader(bytes.NewReader(b[8:]))
 		out := make([]byte, n)
 		if _, err := io.ReadFull(fr, out); err != nil {
-			fr.Close()
+			_ = fr.Close()
 			return nil, fmt.Errorf("%w: compressed window: %v", ErrIndexCorrupt, err)
 		}
-		fr.Close()
+		_ = fr.Close()
 		return out, nil
 	}
 	if len(b) >= 4 && string(b[:4]) == windowMagicSparse {

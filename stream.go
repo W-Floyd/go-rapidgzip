@@ -256,7 +256,7 @@ func newStreamDecoder(r io.Reader, opts Options, ix *Index) (*streamDecoder, Hea
 	buf := newReadAheadBuffer(r, blockSize, maxBlocks)
 	dec, hdr, err := newParDecoder(buf, 0, -1, opts, ix)
 	if err != nil {
-		buf.close()
+		_ = buf.close()
 		return nil, Header{}, err
 	}
 	return &streamDecoder{dec: dec, buf: buf}, hdr, nil
@@ -289,6 +289,6 @@ func (s *streamDecoder) stop() {
 		s.dec.stop()
 	}
 	if s.buf != nil {
-		s.buf.close()
+		_ = s.buf.close()
 	}
 }
