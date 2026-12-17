@@ -574,3 +574,79 @@ func BenchmarkRawDecode(b *testing.B) {
 		})
 	}
 }
+
+// inflateBenchInput compresses 4 MiB of corpus as raw deflate, flushing every
+// 64 KiB, and returns the stream plus the bit offset of the flush boundary
+// nearest the middle (a block start with no window behind it).
+func inflateBenchInput(b *testing.B, corpus string) (comp []byte, mid int64, n int) {
+	const size, piece = 4 << 20, 64 << 10
+	var buf bytes.Buffer
+	w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := fixtureChunk(corpus, 1, size)
+	for off := 0; off < size; off += piece {
+		if _, err := w.Write(payload[off : off+piece]); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			b.Fatal(err)
+		}
+		if off+piece == size/2 {
+			mid = int64(buf.Len()) * 8
+		}
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	return buf.Bytes(), mid, size
+}
+
+var inflateBenchCorpora = []string{"mixed", "text", "realistic", "random"}
+
+// BenchmarkInflateDict measures the single-threaded dictionary-mode inflater
+// (sequential and indexed paths).
+func BenchmarkInflateDict(b *testing.B) {
+	for _, corpus := range inflateBenchCorpora {
+		b.Run(corpus, func(b *testing.B) {
+			comp, _, n := inflateBenchInput(b, corpus)
+			b.SetBytes(int64(n))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				inf, err := newInflater(bytes.NewReader(comp), int64(len(comp)), 0, nil, maxMatchOffset, func([]byte) error { return nil })
+				if err != nil {
+					b.Fatal(err)
+				}
+				for {
+					if err := inf.nextBlock(); err == io.EOF {
+						break
+					} else if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkInflateChunk measures the byte-output inflater used by parallel
+// speculative chunks, decoding the second half of the stream without its
+// window (so matches into the window become spans).
+func BenchmarkInflateChunk(b *testing.B) {
+	for _, corpus := range inflateBenchCorpora {
+		b.Run(corpus, func(b *testing.B) {
+			comp, mid, n := inflateBenchInput(b, corpus)
+			b.SetBytes(int64(n / 2))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ch := decodeSegment(bytes.NewReader(comp), int64(len(comp)), mid, 0, 0, marksNone)
+				if ch.err != nil {
+					b.Fatal(ch.err)
+				}
+				putOutBuf(ch.out)
+				releaseChunk(ch)
+			}
+		})
+	}
+}
