@@ -261,41 +261,45 @@ func TestDifferentialReadBufferLifetime(t *testing.T) {
 	}
 }
 
-// TestDifferentialIndexDeterminism checks that indexes built at different
-// worker counts and chunk sizes are byte-identical for the same options.
+// TestDifferentialIndexDeterminism checks that indexes captured while reading
+// at any worker count and chunk size are byte-identical to BuildIndex with the
+// same options.
 func TestDifferentialIndexDeterminism(t *testing.T) {
 	payload := makePayload(700, 1<<20)
 	comp := gzFlushed(t, payload, 64<<10)
 
-	build := func(ws, cs int) []byte {
-		opts := []Option{WithWorkers(ws), WithKeepIndex(true), WithIndexSpacing(256 << 10)}
-		if cs != 0 {
-			opts = append(opts, WithChunkSize(cs))
-		}
-		r, err := NewReaderWithOptions(bytes.NewReader(comp), opts...)
+	for _, sparse := range []bool{false, true} {
+		base := []Option{WithIndexSpacing(256 << 10), WithSparseWindows(sparse)}
+		ix, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), base...)
 		if err != nil {
-			t.Fatalf("w%d cs%d: %v", ws, cs, err)
+			t.Fatal(err)
 		}
-		defer r.Close()
-		if _, err := io.Copy(io.Discard, r); err != nil {
-			t.Fatalf("w%d cs%d: %v", ws, cs, err)
+		want, err := ix.Bytes()
+		if err != nil {
+			t.Fatal(err)
 		}
-		idx, ierr := r.Index()
-		if ierr != nil {
-			t.Fatalf("w%d cs%d: index: %v", ws, cs, ierr)
-		}
-		b, berr := idx.Bytes()
-		if berr != nil {
-			t.Fatalf("w%d cs%d: index bytes: %v", ws, cs, berr)
-		}
-		return append([]byte(nil), b...)
-	}
-	want := build(1, 1<<20)
-	for _, ws := range []int{2, 4, 8} {
-		for _, cs := range []int{0, 256 << 10, 1 << 20, 4 << 20} {
-			got := build(ws, cs)
-			if !bytes.Equal(got, want) {
-				t.Errorf("w%d cs%d: index differs (%d vs %d bytes)", ws, cs, len(got), len(want))
+		for _, ws := range []int{1, 2, 4, 8} {
+			for _, cs := range []int{0, 256 << 10, 1 << 20, 4 << 20} {
+				opts := append([]Option{WithWorkers(ws), WithKeepIndex(true), WithChunkSize(cs)}, base...)
+				r, err := NewReaderWithOptions(bytes.NewReader(comp), opts...)
+				if err != nil {
+					t.Fatalf("sparse=%v w%d cs%d: %v", sparse, ws, cs, err)
+				}
+				if _, err := io.Copy(io.Discard, r); err != nil {
+					t.Fatalf("sparse=%v w%d cs%d: %v", sparse, ws, cs, err)
+				}
+				idx, err := r.Index()
+				if err != nil {
+					t.Fatalf("sparse=%v w%d cs%d: index: %v", sparse, ws, cs, err)
+				}
+				got, err := idx.Bytes()
+				if err != nil {
+					t.Fatalf("sparse=%v w%d cs%d: index bytes: %v", sparse, ws, cs, err)
+				}
+				r.Close()
+				if !bytes.Equal(got, want) {
+					t.Errorf("sparse=%v w%d cs%d: index differs from BuildIndex (%d vs %d bytes)", sparse, ws, cs, len(got), len(want))
+				}
 			}
 		}
 	}

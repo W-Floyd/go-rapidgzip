@@ -44,6 +44,12 @@ func TestRawReaderMatchesStdlibFlate(t *testing.T) {
 		if !bytes.Equal(got, payload) {
 			t.Fatalf("workers=%d: output mismatch (got %d bytes, want %d)", ws, len(got), len(payload))
 		}
+		if err := r.Reset(bytes.NewReader(comp)); err != nil {
+			t.Fatalf("workers=%d: Reset: %v", ws, err)
+		}
+		if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("workers=%d: after Reset: %d bytes, err %v", ws, len(got), err)
+		}
 		r.Close()
 	}
 	// Non-seekable source.

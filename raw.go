@@ -12,12 +12,7 @@ import (
 //
 // It is the caller's responsibility to call Reader.Close when done.
 func NewRawReader(r io.Reader, opts ...Option) (*Reader, error) {
-	cfg := DefaultOptions()
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
+	cfg := newOptions(opts)
 	cfg.raw = true
 	cfg.Multistream = false
 	z := &Reader{opts: cfg}
@@ -31,18 +26,13 @@ func NewRawReader(r io.Reader, opts ...Option) (*Reader, error) {
 // Sequential Reads use the parallel pipeline; Seek and ReadAt require an
 // attached index (WithIndex).
 func NewRawReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
-	cfg := DefaultOptions()
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
+	cfg := newOptions(opts)
 	cfg.raw = true
 	cfg.Multistream = false
 	if size <= 0 {
 		size = readerSize(ra, size)
 	}
-	z := &Reader{opts: cfg, ra: ra, raSize: size}
+	z := &Reader{opts: cfg}
 	if err := z.resetRaw(io.NewSectionReader(ra, 0, size)); err != nil {
 		return nil, err
 	}
@@ -65,7 +55,10 @@ func (z *Reader) resetRaw(r io.Reader) error {
 		raw:         true,
 	}
 	if opts.Workers != 1 {
-		ix := z.newIndex(opts, r)
+		var ix *Index
+		if opts.KeepIndex {
+			ix = opts.emptyIndex(sizeOfReader(r))
+		}
 		if ra, ok := r.(io.ReaderAt); ok {
 			if size := sizeOfReader(r); size >= 0 {
 				if p, err := newParallelReader(ra, 0, size, opts, ix); err == nil {
@@ -92,29 +85,4 @@ func (z *Reader) resetRaw(r io.Reader) error {
 	}
 	z.decompressor = flate.NewReader(z.r)
 	return nil
-}
-
-// newIndex builds the index-to-capture for KeepIndex when enabled.
-func (z *Reader) newIndex(opts Options, r io.Reader) *Index {
-	if !opts.KeepIndex {
-		return nil
-	}
-	ws := opts.WindowSize
-	if ws <= 0 {
-		ws = maxMatchOffset
-	}
-	spacing := opts.IndexSpacing
-	if spacing <= 0 {
-		spacing = 1 << 20
-	}
-	size := sizeOfReader(r)
-	if size < 0 {
-		size = 0
-	}
-	return &Index{
-		CompressedSize: size,
-		Spacing:        spacing,
-		WindowSize:     ws,
-		SparseWindows:  opts.SparseWindows,
-	}
 }

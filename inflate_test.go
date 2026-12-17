@@ -8,22 +8,6 @@ import (
 	"testing"
 )
 
-func compressGzip(t *testing.T, data []byte, level int) []byte {
-	t.Helper()
-	var b bytes.Buffer
-	w, err := stdgzip.NewWriterLevel(&b, level)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return b.Bytes()
-}
-
 // makePayload builds deterministic mixed compressible/incompressible data.
 func makePayload(seed int64, n int) []byte {
 	rng := rand.New(rand.NewSource(seed))

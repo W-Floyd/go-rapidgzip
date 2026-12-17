@@ -41,7 +41,6 @@ type parDecoder struct {
 	initStep  int64   // initial compressed grid spacing in bytes
 	compStep  int64   // current compressed grid spacing in bytes
 	gridPos   []int64 // absolute bit position of each grid line
-	ratio     float64 // observed compressed bytes per uncompressed byte
 	ratioInit bool
 	maxOut    int
 	verifyCRC bool
@@ -67,7 +66,6 @@ type parDecoder struct {
 	closed        bool
 	serialScratch decodeScratch
 
-	started      bool
 	finished     bool
 	fatal        error
 	inMember     bool
@@ -326,7 +324,7 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if t.cancelled.Load() {
 		return
 	}
-	sc.outHint = outHintFor(t.hintTarget, d.autoChunk, d.opts.ChunkSize)
+	sc.outHint = outHintFor(t.hintTarget)
 	if sc.outHint > d.maxOut {
 		sc.outHint = d.maxOut
 	}
@@ -334,13 +332,11 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	t.ch.finalizeOutput()
 }
 
-// outHintFor returns the initial output-buffer capacity hint for a task. An
-// auto-tuned decoder uses the resolved chunk size rather than autoChunkMax so
-// output buffers are not over-allocated by 2x or more at high worker counts.
-func outHintFor(hintTarget int, auto bool, chunkSize int) int {
-	if hintTarget <= 0 {
-		hintTarget = chunkSize
-	}
+// outHintFor returns the initial output-buffer capacity hint for a task.
+// hintTarget is the chunk size resolved when the task was scheduled, not
+// autoChunkMax, so buffers are not over-allocated at high worker counts.
+// Workers must not read opts.ChunkSize: the consumer rewrites it on auto-tune.
+func outHintFor(hintTarget int) int {
 	if hintTarget <= 0 {
 		hintTarget = 1 << 20
 	}
@@ -474,12 +470,13 @@ func (d *parDecoder) scheduleBGZF() {
 		g := d.nextSched
 		b := d.blocks[g]
 		t := &parTask{
-			grid:     g,
-			gen:      d.gen,
-			done:     make(chan struct{}),
-			exact:    true,
-			startBit: b.deflateOff * 8,
-			stopBit:  (b.blockEnd - 8) * 8,
+			grid:       g,
+			gen:        d.gen,
+			done:       make(chan struct{}),
+			exact:      true,
+			startBit:   b.deflateOff * 8,
+			stopBit:    (b.blockEnd - 8) * 8,
+			hintTarget: d.opts.ChunkSize,
 		}
 		d.pendingTasks[g] = t
 		select {
@@ -980,7 +977,13 @@ func (p *parallelReader) ReadBuffer() ([]byte, error) {
 	if p.closed {
 		return nil, io.ErrClosedPipe
 	}
-	data, err := p.dec.next()
+	var data []byte
+	var err error
+	if p.stream != nil {
+		data, err = p.stream.next()
+	} else {
+		data, err = p.dec.next()
+	}
 	if err != nil {
 		p.err = err
 		return nil, err

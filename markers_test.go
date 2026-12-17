@@ -32,17 +32,15 @@ func TestEnsureCapRecyclesIntoPool(t *testing.T) {
 	}
 }
 
-func TestOutHintForAutoUsesChunkSize(t *testing.T) {
-	hint := outHintFor(0, true, 2<<20)
-	want := (2 << 20) + (2<<20)/4 + 64<<10
-	if hint != want {
-		t.Fatalf("outHintFor auto = %d, want %d", hint, want)
-	}
-	if hint >= outHintFor(0, true, autoChunkMax) {
-		t.Fatalf("auto hint at 2 MiB unexpectedly >= autoChunkMax hint")
-	}
-	if got := outHintFor(1<<20, false, 0); got != (1<<20)+(1<<20)/4+64<<10 {
-		t.Fatalf("explicit hint = %d", got)
+func TestOutHintFor(t *testing.T) {
+	for _, tc := range []struct{ target, want int }{
+		{0, (1 << 20) + (1<<20)/4 + 64<<10},
+		{2 << 20, (2 << 20) + (2<<20)/4 + 64<<10},
+		{autoChunkMax, autoChunkMax + autoChunkMax/4 + 64<<10},
+	} {
+		if got := outHintFor(tc.target); got != tc.want {
+			t.Errorf("outHintFor(%d) = %d, want %d", tc.target, got, tc.want)
+		}
 	}
 }
 

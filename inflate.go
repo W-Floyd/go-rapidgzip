@@ -438,13 +438,11 @@ type inflater struct {
 	final    bool
 	sink     func([]byte) error // receives emitted bytes (may be nil)
 	emitted  int64              // bytes handed to sink
-	err      error
 
 	// Byte output mode (parallel speculative chunks). When bw != nil the
 	// dictionary is bypassed and output is written into bw.out with window
 	// references recorded as spans.
-	bw     *byteWriter
-	maxOut int
+	bw *byteWriter
 }
 
 func newInflater(src io.ReaderAt, size int64, bitPos int64, dict []byte, windowSize int, sink func([]byte) error) (*inflater, error) {
@@ -466,19 +464,6 @@ func (f *inflater) flush() error {
 	}
 	f.emitted += int64(len(buf))
 	return f.sink(buf)
-}
-
-// uncompressedOffset returns the unprotected uncompressed offset of the byte
-// after the last decoded byte (including pending, unflushed output).
-func (f *inflater) uncompressedOffset() int64 {
-	// Pending bytes are hist[rdPos:wrPos] when not wrapped; after a wrap
-	// readFlush resets to 0,0. Since we flush immediately at block ends,
-	// pending is typically zero here. Use emitted + pending size.
-	pending := f.dict.wrPos - f.dict.rdPos
-	if pending < 0 {
-		pending += len(f.dict.hist)
-	}
-	return f.emitted + int64(pending)
 }
 
 func (f *inflater) nextBlock() error {

@@ -11,10 +11,6 @@ import (
 // been discarded from the bounded read-ahead buffer.
 var errStreamGap = errors.New("gzip: read-ahead buffer gap")
 
-// errStreamAhead marks a speculative read whose offset lies too far beyond
-// the produced frontier to wait for without deadlocking on the memory cap.
-var errStreamAhead = errors.New("gzip: read beyond read-ahead window")
-
 type raBlock struct {
 	start int64
 	data  []byte

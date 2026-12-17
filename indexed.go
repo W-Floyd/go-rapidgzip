@@ -179,12 +179,10 @@ type indexedDecoder struct {
 	memberUncmp  int64
 	memberCrc    uint32
 	memberSize   uint32
-	started      bool
 	wantIndex    bool
 	ix           *Index
 	spacing      int
 	lastPoint    int64
-	onRawBlock   func(bitPos, uncmp int64, window []byte)
 	verifyCRC    bool
 	crcOpt       bool
 	partial      bool // started mid-member from an index checkpoint
@@ -198,14 +196,8 @@ func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, op
 }
 
 func newIndexedDecoderAt(ra io.ReaderAt, size int64, bitPos int64, dict []byte, opts Options, ix *Index, startEmittingIndex, fullMember bool) (*indexedDecoder, error) {
-	ws := opts.WindowSize
-	if ws <= 0 {
-		ws = maxMatchOffset
-	}
-	spacing := opts.IndexSpacing
-	if spacing <= 0 {
-		spacing = 1 << 20
-	}
+	ws := opts.windowSize()
+	spacing := opts.indexSpacing()
 	d := &indexedDecoder{
 		ra:          ra,
 		size:        size,
@@ -249,11 +241,7 @@ func (d *indexedDecoder) pump() error {
 		if d.wantIndex && (d.needFirstPnt || uncmp-d.lastPoint >= int64(d.spacing)) {
 			var win []byte
 			if !d.needFirstPnt {
-				ws := d.opts.WindowSize
-				if ws <= 0 {
-					ws = maxMatchOffset
-				}
-				win = d.inf.dict.window(ws)
+				win = d.inf.dict.window(d.opts.windowSize())
 			}
 			addCheckpoint(d.ix, bitPos, uncmp, win)
 			d.needFirstPnt = false
@@ -333,10 +321,7 @@ func (d *indexedDecoder) finishMember() error {
 		return err
 	}
 	_ = hdr
-	ws := d.opts.WindowSize
-	if ws <= 0 {
-		ws = maxMatchOffset
-	}
+	ws := d.opts.windowSize()
 	d.memberUncmp = d.decodedPos
 	if d.wantIndex && d.memberUncmp-d.lastPoint >= int64(d.spacing) {
 		// Member-boundary checkpoint: windowless, at the first deflate block.
@@ -452,26 +437,11 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 	if _, _, _, ok := isBGZFHeader(ra, size, 0); ok {
 		return buildBGZFIndex(ra, size, opts)
 	}
-	ws := opts.WindowSize
-	if ws <= 0 {
-		ws = maxMatchOffset
-	}
-	spacing := opts.IndexSpacing
-	if spacing <= 0 {
-		spacing = 1 << 20
-	}
-	hdr, deflateOff, err := parseMemberHeader(ra, size, 0)
+	_, deflateOff, err := parseMemberHeader(ra, size, 0)
 	if err != nil {
 		return nil, err
 	}
-	_ = hdr
-	ix := &Index{
-		CompressedSize:   max(size, 0),
-		UncompressedSize: 0,
-		Spacing:          spacing,
-		WindowSize:       ws,
-		SparseWindows:    opts.SparseWindows,
-	}
+	ix := opts.emptyIndex(size)
 	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, ix, true)
 	if err != nil {
 		return nil, err
@@ -493,12 +463,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 // BuildIndex scans a gzip file in memory-backed io.ReaderAt form and returns a
 // complete index. The provided size must be the compressed file size.
 func BuildIndex(r io.ReaderAt, size int64, opts ...Option) (*Index, error) {
-	cfg := DefaultOptions()
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
+	cfg := newOptions(opts)
 	if size < 0 {
 		return nil, fmt.Errorf("%w: negative size", ErrInvalidOptions)
 	}
@@ -576,18 +541,11 @@ func readerSize(ra io.ReaderAt, declared int64) int64 {
 // NewReaderAt opens a gzip reader over a random-access source, enabling Seek,
 // ReadAt, and indexed decoding.
 func NewReaderAt(ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
-	cfg := DefaultOptions()
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
+	cfg := newOptions(opts)
 	if size <= 0 {
 		size = readerSize(ra, size)
 	}
 	z := &Reader{opts: cfg}
-	z.ra = ra
-	z.raSize = size
 	if err := z.resetSequential(io.NewSectionReader(ra, 0, size)); err != nil {
 		return nil, err
 	}

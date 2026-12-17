@@ -7,13 +7,10 @@ import (
 	"sync"
 )
 
+// A window index win addresses byte win of the left-aligned 32 KiB window
+// preceding a chunk: relative to chunk output position n, a source at
+// chunk-relative position p = n-dist maps to win = maxMatchOffset + p.
 const (
-	// markerBase is the size of the 32 KiB preceding-window coordinate space.
-	// A window index win addresses byte win of the left-aligned 32 KiB window
-	// preceding a chunk: relative to chunk output position n, a source at
-	// absolute chunk-relative position p = n-dist maps to win = 32768 + p.
-	markerBase = maxMatchOffset // 32768
-
 	maxPooledOutCap   = 8 << 20 // bytes
 	maxPooledSpanCap  = 1 << 18 // spans
 	maxPooledTaintCap = 1 << 18 // ranges

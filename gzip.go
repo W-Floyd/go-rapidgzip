@@ -56,13 +56,6 @@ type flateReader interface {
 	io.ByteReader
 }
 
-func newFlateReader(r io.Reader) flateReader {
-	if rr, ok := r.(flateReader); ok {
-		return rr
-	}
-	return bufio.NewReader(r)
-}
-
 // Reader reads uncompressed data from a gzip-format stream.
 //
 // In general, a gzip file can be a concatenation of gzip members; Read
@@ -83,9 +76,6 @@ type Reader struct {
 	// parallel, when non-nil, is the active parallel decode pipeline.
 	// When nil, decoding uses the sequential path.
 	parallel *parallelReader
-	// resetReader remembers the reader passed to the last Reset so that
-	// NewReaderWithOptions/NewReaderAt can replay it after applying options.
-	pendingOpts []Option
 	// raw indicates a bare DEFLATE stream (no gzip framing).
 	raw bool
 
@@ -112,13 +102,7 @@ func NewReader(r io.Reader) (*Reader, error) {
 // NewReaderWithOptions creates a Reader with the given options. Parallel
 // decompression is enabled by default when the input allows it.
 func NewReaderWithOptions(r io.Reader, opts ...Option) (*Reader, error) {
-	cfg := DefaultOptions()
-	for _, o := range opts {
-		if o != nil {
-			o(&cfg)
-		}
-	}
-	z := &Reader{opts: cfg}
+	z := &Reader{opts: newOptions(opts)}
 	if err := z.Reset(r); err != nil {
 		return nil, err
 	}
@@ -129,6 +113,9 @@ func NewReaderWithOptions(r io.Reader, opts ...Option) (*Reader, error) {
 // its original state from NewReader, but reading from r instead.
 func (z *Reader) Reset(r io.Reader) error {
 	z.stopParallel()
+	if z.opts.raw {
+		return z.resetRaw(r)
+	}
 	return z.resetSequential(r)
 }
 
@@ -151,19 +138,7 @@ func (z *Reader) resetSequential(r io.Reader) error {
 			if size := sizeOfReader(r); size >= 0 {
 				var ix *Index
 				if z.opts.KeepIndex {
-					ws := z.opts.WindowSize
-					if ws <= 0 {
-						ws = maxMatchOffset
-					}
-					spacing := z.opts.IndexSpacing
-					if spacing <= 0 {
-						spacing = 1 << 20
-					}
-					ix = &Index{
-						CompressedSize: size,
-						Spacing:        spacing,
-						WindowSize:     ws,
-					}
+					ix = z.opts.emptyIndex(size)
 				}
 				if p, err := newParallelReader(ra, 0, size, z.opts, ix); err == nil {
 					z.parallel = p
@@ -181,20 +156,7 @@ func (z *Reader) resetSequential(r io.Reader) error {
 	if z.opts.Workers != 1 {
 		var ix *Index
 		if z.opts.KeepIndex {
-			ws := z.opts.WindowSize
-			if ws <= 0 {
-				ws = maxMatchOffset
-			}
-			spacing := z.opts.IndexSpacing
-			if spacing <= 0 {
-				spacing = 1 << 20
-			}
-			ix = &Index{
-				CompressedSize: 0,
-				Spacing:        spacing,
-				WindowSize:     ws,
-				SparseWindows:  z.opts.SparseWindows,
-			}
+			ix = z.opts.emptyIndex(0)
 		}
 		if sd, hdr, err := newStreamDecoder(r, z.opts, ix); err == nil {
 			z.parallel = &parallelReader{dec: sd.dec, hdr: hdr, ms: z.opts.Multistream, stream: sd}
@@ -210,19 +172,7 @@ func (z *Reader) resetSequential(r io.Reader) error {
 		if ra, ok := r.(io.ReaderAt); ok {
 			size := sizeOfReader(r)
 			if size >= 0 {
-				ws := z.opts.WindowSize
-				if ws <= 0 {
-					ws = maxMatchOffset
-				}
-				spacing := z.opts.IndexSpacing
-				if spacing <= 0 {
-					spacing = 1 << 20
-				}
-				z.index = &Index{
-					CompressedSize: size,
-					Spacing:        spacing,
-					WindowSize:     ws,
-				}
+				z.index = z.opts.emptyIndex(size)
 				z.ra = ra
 				z.raSize = size
 				// Deflate starts after the first member header.

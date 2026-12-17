@@ -90,6 +90,41 @@ func DefaultOptions() Options {
 	}
 }
 
+// newOptions returns DefaultOptions with opts applied in order.
+func newOptions(opts []Option) Options {
+	cfg := DefaultOptions()
+	for _, o := range opts {
+		if o != nil {
+			o(&cfg)
+		}
+	}
+	return cfg
+}
+
+func (o Options) windowSize() int {
+	if o.WindowSize <= 0 {
+		return maxMatchOffset
+	}
+	return o.WindowSize
+}
+
+func (o Options) indexSpacing() int {
+	if o.IndexSpacing <= 0 {
+		return 1 << 20
+	}
+	return o.IndexSpacing
+}
+
+// emptyIndex returns an index with o's geometry, to be filled while decoding.
+func (o Options) emptyIndex(compressedSize int64) *Index {
+	return &Index{
+		CompressedSize: max(compressedSize, 0),
+		Spacing:        o.indexSpacing(),
+		WindowSize:     o.windowSize(),
+		SparseWindows:  o.SparseWindows,
+	}
+}
+
 // Option is a functional option for Reader/Index construction.
 type Option func(*Options)
 

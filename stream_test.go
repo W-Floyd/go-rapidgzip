@@ -137,17 +137,26 @@ func TestNonSeekableParallelClose(t *testing.T) {
 }
 
 func TestNonSeekableParallelReadBuffer(t *testing.T) {
-	payload := makePayload(31, 2<<20)
-	comp := gz(t, payload, stdgzip.DefaultCompression)
+	payload := makePayload(31, 32<<20)
+	comp := gz(t, payload, stdgzip.BestSpeed)
 	r, err := NewReaderWithOptions(&onlyReader{r: bytes.NewReader(comp)}, WithWorkers(4), WithChunkSize(64<<10))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	rab := r.parallel.stream.buf
 	var got []byte
+	var peak int
 	for {
 		b, err := r.ReadBuffer()
 		got = append(got, b...)
+		rab.mu.Lock()
+		held := 0
+		for _, blk := range rab.blocks {
+			held += len(blk.data)
+		}
+		rab.mu.Unlock()
+		peak = max(peak, held)
 		if err == io.EOF {
 			break
 		}
@@ -157,5 +166,8 @@ func TestNonSeekableParallelReadBuffer(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("ReadBuffer mismatch on non-seekable stream")
+	}
+	if int64(peak) > rab.maxBytes {
+		t.Fatalf("read-ahead held %d bytes of %d compressed, cap %d", peak, len(comp), rab.maxBytes)
 	}
 }

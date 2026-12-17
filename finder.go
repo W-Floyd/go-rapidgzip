@@ -270,31 +270,6 @@ func checkDynamicHeader(b *bitSlice) bool {
 	return true
 }
 
-// checkDeflateHeaderAt checks for a valid-looking block header at an
-// absolute bit position by reading a small window around it from ra.
-func checkDeflateHeaderAt(ra io.ReaderAt, size, bitPos int64) bool {
-	if bitPos < 0 || (size >= 0 && bitPos+64 > size*8) {
-		return false
-	}
-	startByte := bitPos >> 3
-	if startByte < 0 {
-		return false
-	}
-	buf := make([]byte, 4096)
-	n, err := ra.ReadAt(buf, startByte)
-	if n < 6 && (size < 0 || startByte+int64(n) < size) {
-		// Allow short read near EOF for io.ReaderAt implementations that
-		// return n>0 with io.EOF.
-		if err != nil && err != io.EOF {
-			return false
-		}
-	}
-	if n < 4 {
-		return false
-	}
-	return checkDeflateHeader(buf[:n], int(bitPos-startByte*8))
-}
-
 // findCandidateFrom scans bit by bit from relStart up to relLimit in data
 // (bit offsets relative to data[0]) for the first valid-looking dynamic or
 // stored block header.
@@ -329,13 +304,6 @@ func findCandidateFrom(data []byte, relStart, relLimit int) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-// findCandidate searches from absBit forward for a valid-looking deflate
-// block header, reading compressed windows from ra. It returns the absolute
-// bit offset. maxBits bounds the scan distance.
-func findCandidate(ra io.ReaderAt, size, absBit, maxBits int64) (int64, bool) {
-	return findCandidateBuf(ra, size, absBit, maxBits, nil)
 }
 
 // findCandidateBuf is findCandidate reusing scratch for the read window.

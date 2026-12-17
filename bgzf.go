@@ -155,19 +155,8 @@ func buildBGZFIndex(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: not BGZF", ErrHeader)
 	}
-	ws := opts.WindowSize
-	if ws <= 0 {
-		ws = maxMatchOffset
-	}
-	spacing := opts.IndexSpacing
-	if spacing <= 0 {
-		spacing = 1 << 20
-	}
-	ix := &Index{
-		CompressedSize: size,
-		Spacing:        spacing,
-		WindowSize:     ws,
-	}
+	ix := opts.emptyIndex(size)
+	spacing := ix.Spacing
 	var (
 		uncmp     int64
 		lastPoint int64 = -1
