@@ -68,21 +68,40 @@ func TestRawReaderMatchesStdlibFlate(t *testing.T) {
 	}
 }
 
-func TestRawReaderTruncatedReturnsError(t *testing.T) {
+func TestTruncatedInputReturnsUnexpectedEOF(t *testing.T) {
 	payload := makePayload(702, 1<<20)
-	comp := deflateBytes(t, payload)
-	trunc := comp[:len(comp)/2]
-	r, err := NewRawReader(bytes.NewReader(trunc), WithWorkers(4))
-	if err != nil {
-		t.Fatalf("NewRawReader: %v", err)
-	}
-	defer r.Close()
-	got, rerr := io.ReadAll(r)
-	if rerr == nil {
-		t.Fatalf("expected error from truncated raw stream, got %d bytes", len(got))
-	}
-	if len(got) >= len(payload) {
-		t.Fatalf("truncated stream produced full payload")
+	rawComp := deflateBytes(t, payload)
+	gzComp := gz(t, payload, stdgzip.DefaultCompression)
+	for _, tc := range []struct {
+		name string
+		comp []byte
+		open func(b []byte, opts ...Option) (*Reader, error)
+	}{
+		{"raw-at", rawComp, func(b []byte, opts ...Option) (*Reader, error) {
+			return NewRawReaderAt(bytes.NewReader(b), int64(len(b)), opts...)
+		}},
+		{"raw-stream", rawComp, func(b []byte, opts ...Option) (*Reader, error) {
+			return NewRawReader(readerOnly{bytes.NewReader(b)}, opts...)
+		}},
+		{"gzip-at", gzComp, func(b []byte, opts ...Option) (*Reader, error) {
+			return NewReaderAt(bytes.NewReader(b), int64(len(b)), opts...)
+		}},
+		{"gzip-stream", gzComp, func(b []byte, opts ...Option) (*Reader, error) {
+			return NewReaderWithOptions(readerOnly{bytes.NewReader(b)}, opts...)
+		}},
+	} {
+		for _, workers := range []int{1, 4} {
+			for _, cut := range []int{5, len(tc.comp) / 2, len(tc.comp) - 1} {
+				r, err := tc.open(tc.comp[:cut], WithWorkers(workers))
+				if err == nil {
+					_, err = io.Copy(io.Discard, r)
+					r.Close()
+				}
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("%s w%d cut@%d: err = %v, want io.ErrUnexpectedEOF", tc.name, workers, cut, err)
+				}
+			}
+		}
 	}
 }
 
