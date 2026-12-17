@@ -8,6 +8,8 @@ type Index struct {
 	Spacing          int
 	WindowSize       int
 	Points           []Point
+	// SparseWindows, when true, serializes windows compressed/sparse.
+	SparseWindows bool
 }
 
 // Point is one seek checkpoint.
@@ -16,6 +18,9 @@ type Point struct {
 	UncmpOffset int64  // byte offset in the uncompressed stream
 	Bits        uint8  // 0-7 bits to prime from the preceding byte
 	Window      []byte // preceding WindowSize uncompressed bytes, or nil
+	// UsedWindow lists the window indices referenced by markers at this
+	// checkpoint (in-memory only; used for sparse serialization).
+	UsedWindow []uint16
 }
 
 // FindPoint returns the greatest point with UncmpOffset <= off.

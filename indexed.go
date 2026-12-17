@@ -443,6 +443,7 @@ func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
 		UncompressedSize: 0,
 		Spacing:          spacing,
 		WindowSize:       ws,
+		SparseWindows:    opts.SparseWindows,
 	}
 	d, err := newIndexedDecoder(ra, size, deflateOff*8, nil, opts, ix, true)
 	if err != nil {

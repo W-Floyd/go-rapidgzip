@@ -434,6 +434,13 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 					win = d.windowAt(out, mk.out)
 				}
 				addCheckpoint(d.ix, mk.bitPos, absUnc, win)
+				// Only a checkpoint at exactly the chunk start has a window
+				// whose marker usage is fully described by this chunk.
+				if d.opts.SparseWindows && !d.needFirst && mk.out == 0 {
+					if used := ch.markers.usedWindowIndices(); len(used) > 0 {
+						d.ix.Points[len(d.ix.Points)-1].UsedWindow = used
+					}
+				}
 				d.needFirst = false
 				d.lastPoint = absUnc
 			}

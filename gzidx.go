@@ -16,6 +16,7 @@ const (
 	gzidxHeaderSize  = 5 + 1 + 1 + 8 + 8 + 4 + 4 + 4 // 35
 	gzidxPointSizeV1 = 8 + 8 + 1 + 1                 // 18
 	gzidxPointSizeV0 = 8 + 8 + 1                     // 17
+	gzidxFlagSparseWindows = 1 << 0                  // header byte 6: sparse/compressed windows with length prefixes
 	minWindowSize    = 32768
 	maxIndexPoints   = 1 << 28
 )
@@ -31,6 +32,9 @@ func (ix *Index) Clone() *Index {
 		c.Points[i] = p
 		if p.Window != nil {
 			c.Points[i].Window = slices.Clone(p.Window)
+		}
+		if p.UsedWindow != nil {
+			c.Points[i].UsedWindow = slices.Clone(p.UsedWindow)
 		}
 	}
 	return &c
@@ -98,6 +102,9 @@ func (ix *Index) WriteTo(w io.Writer) (int64, error) {
 	copy(buf[0:5], gzidxMagic)
 	buf[5] = gzidxVersion
 	buf[6] = 0
+	if ix.SparseWindows {
+		buf[6] = gzidxFlagSparseWindows
+	}
 	le.PutUint64(buf[7:15], uint64(ix.CompressedSize))
 	le.PutUint64(buf[15:23], uint64(ix.UncompressedSize))
 	le.PutUint32(buf[23:27], uint32(ix.Spacing))
@@ -131,6 +138,29 @@ func (ix *Index) WriteTo(w io.Writer) (int64, error) {
 	for i := range ix.Points {
 		p := &ix.Points[i]
 		if p.Window == nil {
+			continue
+		}
+		if ix.SparseWindows {
+			dense := denseWindow(p.Window, ix.WindowSize)
+			enc := compressWindow(dense)
+			if len(p.UsedWindow) > 0 {
+				sp := sparseWindowFromUsed(dense, p.UsedWindow)
+				if len(sp) < len(enc) {
+					enc = sp
+				}
+			}
+			var lb [4]byte
+			le.PutUint32(lb[:], uint32(len(enc)))
+			n, err := w.Write(lb[:])
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
+			n, err = w.Write(enc)
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
 			continue
 		}
 		if len(p.Window) == ix.WindowSize {
@@ -200,11 +230,16 @@ func ReadIndex(r io.Reader) (*Index, error) {
 	if version > gzidxVersion {
 		return nil, fmt.Errorf("%w: %d", ErrUnsupportedIndexVersion, version)
 	}
+	flags := hdr[6]
+	if flags&^gzidxFlagSparseWindows != 0 {
+		return nil, fmt.Errorf("%w: unsupported flags 0x%x", ErrIndexCorrupt, flags)
+	}
 	ix := &Index{
 		CompressedSize:   int64(le.Uint64(hdr[7:15])),
 		UncompressedSize: int64(le.Uint64(hdr[15:23])),
 		Spacing:          int(le.Uint32(hdr[23:27])),
 		WindowSize:       int(le.Uint32(hdr[27:31])),
+		SparseWindows:    flags&gzidxFlagSparseWindows != 0,
 	}
 	npoints := le.Uint32(hdr[31:35])
 	if npoints > maxIndexPoints {
@@ -248,11 +283,42 @@ func ReadIndex(r io.Reader) (*Index, error) {
 		if !hasWindow[i] {
 			continue
 		}
+		if ix.SparseWindows {
+			var lb [4]byte
+			if _, err := io.ReadFull(r, lb[:]); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
+			}
+			n := int(le.Uint32(lb[:]))
+			if n < 0 || n > ix.WindowSize+16 {
+				return nil, fmt.Errorf("%w: invalid encoded window length %d", ErrIndexCorrupt, n)
+			}
+			enc := make([]byte, n)
+			if _, err := io.ReadFull(r, enc); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
+			}
+			dec, derr := decompressWindow(enc, ix.WindowSize)
+			if derr != nil {
+				return nil, derr
+			}
+			if len(dec) < ix.WindowSize {
+				dec = denseWindow(dec, ix.WindowSize)
+			}
+			ix.Points[i].Window = dec
+			continue
+		}
 		w := make([]byte, ix.WindowSize)
 		if _, err := io.ReadFull(r, w); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 		}
-		ix.Points[i].Window = w
+		if len(w) >= 4 && (string(w[:4]) == windowMagicDeflate || string(w[:4]) == windowMagicSparse) {
+			dec, derr := decompressWindow(w, ix.WindowSize)
+			if derr != nil {
+				return nil, derr
+			}
+			ix.Points[i].Window = dec
+		} else {
+			ix.Points[i].Window = w
+		}
 	}
 	if err := ix.Validate(0, 0); err != nil {
 		return nil, err

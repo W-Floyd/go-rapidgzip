@@ -47,6 +47,10 @@ type Options struct {
 	// KeepIndex records confirmed checkpoints while decoding so they can be
 	// exported with Reader.Index.
 	KeepIndex bool
+	// SparseWindows stores index windows compressed (and, when marker usage
+	// is known, sparsely) instead of dense 32 KiB arrays. Default false for
+	// byte-compatibility with indexed_gzip.
+	SparseWindows bool
 }
 
 // DefaultOptions returns the options used by NewReader.
@@ -78,3 +82,6 @@ func WithVerifyCRC(v bool) Option    { return func(o *Options) { o.VerifyCRC = v
 func WithMultistream(v bool) Option  { return func(o *Options) { o.Multistream = v } }
 func WithIndex(ix *Index) Option     { return func(o *Options) { o.Index = ix } }
 func WithKeepIndex(v bool) Option    { return func(o *Options) { o.KeepIndex = v } }
+func WithSparseWindows(v bool) Option {
+	return func(o *Options) { o.SparseWindows = v }
+}

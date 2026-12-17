@@ -4,7 +4,7 @@ Remaining work for go-rapidgzip. See `PLAN.md` for the design.
 
 - [x] Fixture byte-compatibility test for GZIDX v1 (generated in-memory; no binary fixtures checked in).
 - [x] BGZF fast path: detect `BC` extra subfield / `BSIZE`, decode BGZF blocks independently without the finder, build index by scanning headers.
-- [ ] Sparse window storage (store only used window bytes / compressed per rapidgzip's `Window` sparsity) and denser window compression.
+- [x] Sparse window storage (store only used window bytes / compressed per rapidgzip's `Window` sparsity) and denser window compression.
 - [ ] Support `NewReaderAt` with unknown compressed size (`size <= 0` / no exact size upfront).
 - [ ] `RenderBuffer`-style zero-copy output (avoid copying resolved chunk buffers out).
 - [ ] Parallel decoding for non-seekable inputs (read-ahead buffer abstraction like rapidgzip's `SharedFileReader`/`SinglePassFileReader`).
