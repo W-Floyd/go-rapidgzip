@@ -17,25 +17,46 @@ const (
 	maxPooledSpanCap = 1 << 16 // spans
 )
 
-var (
-	outPool = sync.Pool{New: func() any { return new([]byte) }}
+// outFree is a bounded LIFO free list for chunk output buffers. Unlike
+// sync.Pool it survives GC cycles, which matters because chunk buffers are
+// megabytes and re-allocating them every GC would dominate allocation cost.
+// The list is bounded both by entry count and by total retained bytes.
+var outFree struct {
+	mu    sync.Mutex
+	list  [][]byte
+	bytes int
+}
+
+const (
+	maxOutFreeEntries = 64
+	maxOutFreeBytes   = 192 << 20
 )
 
-// getOutBuf returns a byte buffer of length n from the output pool, reusing
-// pooled capacity when available. The returned slice is owned by the caller
-// until it is returned with putOutBuf.
+// getOutBuf returns a zero-length byte buffer with capacity at least n,
+// reusing a pooled buffer when available. The returned slice is owned by the
+// caller until it is returned with putOutBuf.
 func getOutBuf(n int) []byte {
-	if n == 0 {
+	if n <= 0 {
 		return nil
 	}
-	p := outPool.Get().(*[]byte)
-	b := *p
-	if cap(b) < n {
-		b = make([]byte, n)
-	} else {
-		b = b[:n]
+	outFree.mu.Lock()
+	var b []byte
+	for i := len(outFree.list) - 1; i >= 0; i-- {
+		if cap(outFree.list[i]) >= n {
+			b = outFree.list[i]
+			last := len(outFree.list) - 1
+			outFree.list[i] = outFree.list[last]
+			outFree.list[last] = nil
+			outFree.list = outFree.list[:last]
+			outFree.bytes -= cap(b)
+			break
+		}
 	}
-	return b
+	outFree.mu.Unlock()
+	if b == nil {
+		return make([]byte, 0, n)
+	}
+	return b[:0]
 }
 
 func putOutBuf(b []byte) {
@@ -43,7 +64,12 @@ func putOutBuf(b []byte) {
 		return
 	}
 	b = b[:0]
-	outPool.Put(&b)
+	outFree.mu.Lock()
+	if len(outFree.list) < maxOutFreeEntries && outFree.bytes+cap(b) <= maxOutFreeBytes {
+		outFree.list = append(outFree.list, b)
+		outFree.bytes += cap(b)
+	}
+	outFree.mu.Unlock()
 }
 
 // markerSpan describes a patch to apply to chunk output before it is
@@ -84,7 +110,8 @@ func (b *byteWriter) literal(c byte) {
 	b.out = append(b.out, c)
 }
 
-// ensureCap grows out to hold at least extra more bytes.
+// ensureCap grows out to hold at least extra more bytes. The old buffer is
+// returned to the output free list so it can be reused by another chunk.
 func (b *byteWriter) ensureCap(extra int) {
 	if cap(b.out)-len(b.out) >= extra {
 		return
@@ -99,6 +126,7 @@ func (b *byteWriter) ensureCap(extra int) {
 	}
 	nd := make([]byte, len(b.out), newCap)
 	copy(nd, b.out)
+	putOutBuf(b.out)
 	b.out = nd
 }
 

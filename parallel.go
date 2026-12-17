@@ -398,19 +398,25 @@ func (d *parDecoder) updateHist(out []byte) {
 	if keep > d.histMax {
 		keep = d.histMax
 	}
-	nh := make([]byte, 0, max(d.histMax, 64<<10))
-	if len(out) >= keep {
-		nh = append(nh, out[len(out)-keep:]...)
-	} else {
-		fromHist := keep - len(out)
-		start := len(d.hist) - fromHist
-		if start < 0 {
-			start = 0
-		}
-		nh = append(nh, d.hist[start:]...)
-		nh = append(nh, out...)
+	if cap(d.hist) < d.histMax {
+		// Rare path (e.g. WindowSize larger than 32 KiB): allocate once at
+		// the full history capacity so later calls stay allocation-free.
+		nh := make([]byte, 0, max(d.histMax, 64<<10))
+		d.hist = append(nh, d.hist...)
 	}
-	d.hist = nh
+	// Shift the retained tail to the front in place, then append out.
+	if len(out) >= keep {
+		copy(d.hist[:keep], out[len(out)-keep:])
+		d.hist = d.hist[:keep]
+		return
+	}
+	fromHist := keep - len(out)
+	start := len(d.hist) - fromHist
+	if start < 0 {
+		start = 0
+	}
+	n := copy(d.hist[:fromHist], d.hist[start:])
+	d.hist = append(d.hist[:n], out...)
 }
 
 // windowAt returns the last up to ws decoded bytes preceding the point
@@ -615,12 +621,13 @@ func (d *parDecoder) next() ([]byte, error) {
 			d.fatal = err
 			return nil, err
 		}
+		final := ch.final
 		out, err := d.resolveChunk(ch)
 		if err != nil {
 			d.fatal = err
 			return nil, err
 		}
-		if ch.final {
+		if final {
 			if d.bgzf {
 				if err := d.finishBGZFBlock(); err != nil {
 					d.fatal = err
