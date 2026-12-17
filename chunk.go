@@ -3,12 +3,13 @@ package gzip
 import (
 	"errors"
 	"io"
+	"sync"
 )
 
 // blockMark records a deflate block boundary encountered while decoding a
 // speculative chunk. bitPos is the absolute bit position of the boundary and
-// out is the number of output symbols decoded before it, relative to the
-// chunk start.
+// out is the number of output bytes decoded before it, relative to the chunk
+// start.
 type blockMark struct {
 	bitPos int64
 	out    int
@@ -21,41 +22,65 @@ type chunk struct {
 	endBit      int64 // absolute bit position of block boundary after last block
 	final       bool  // segment ended at a deflate final block
 	firstStored bool  // first block is a non-final stored block (btype=0)
-	markers     *markerBuffer
-	out         []byte // symbols converted to bytes in the worker when no markers
-	outCRC      uint32 // IEEE CRC32 of out, computed in the worker
+	out         []byte
+	spans       spanList
+	outCRC      uint32 // IEEE CRC32 of out, computed in the worker when patch-free
+	crcReady    bool   // outCRC is valid (no spans)
 	marks       []blockMark
 	err         error
 }
 
-// finalizeOutput converts a marker-free chunk's symbols to bytes in the worker
-// goroutine, off the serial resolve path. Chunks with window markers are left
-// for resolveChunk, which has the preceding window.
-func (ch *chunk) finalizeOutput() {
-	if ch.err != nil || ch.markers == nil || ch.markers.hasMarkers() || len(ch.markers.data) == 0 {
+var chunkPool = sync.Pool{New: func() any { return new(chunk) }}
+
+func getChunk() *chunk {
+	ch := chunkPool.Get().(*chunk)
+	ch.reset()
+	return ch
+}
+
+func (ch *chunk) reset() {
+	ch.startBit, ch.endBit = 0, 0
+	ch.final, ch.firstStored = false, false
+	ch.out = nil
+	ch.spans = spanList{}
+	ch.outCRC, ch.crcReady = 0, false
+	ch.marks = ch.marks[:0]
+	ch.err = nil
+}
+
+// releaseChunk returns a chunk to the pool after its output slice ownership
+// has been transferred (to the caller or putOutBuf). Span backing storage is
+// retained only within a bounded cap.
+func releaseChunk(ch *chunk) {
+	if ch == nil {
 		return
 	}
-	data := ch.markers.data
-	out := getOutBuf(len(data))
-	n := len(data)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		out[i] = byte(data[i])
-		out[i+1] = byte(data[i+1])
-		out[i+2] = byte(data[i+2])
-		out[i+3] = byte(data[i+3])
-		out[i+4] = byte(data[i+4])
-		out[i+5] = byte(data[i+5])
-		out[i+6] = byte(data[i+6])
-		out[i+7] = byte(data[i+7])
+	if cap(ch.spans.spans) > maxPooledSpanCap {
+		ch.spans.spans = nil
 	}
-	for ; i < n; i++ {
-		out[i] = byte(data[i])
+	ch.out = nil
+	ch.spans = spanList{}
+	ch.marks = ch.marks[:0]
+	ch.err = nil
+	chunkPool.Put(ch)
+}
+
+// finalizeOutput computes the chunk CRC in the worker when the output has no
+// patches. Chunks with spans defer CRC to resolveChunk after patching.
+func (ch *chunk) finalizeOutput() {
+	if ch.err != nil {
+		return
 	}
-	ch.out = out
-	ch.outCRC = crc32Of(out)
-	releaseMarkerBuffer(ch.markers)
-	ch.markers = nil
+	if len(ch.spans.spans) == 0 {
+		ch.outCRC = crc32Of(ch.out)
+		ch.crcReady = true
+	}
+}
+
+// decodeScratch holds per-worker buffers reused across speculative chunks.
+type decodeScratch struct {
+	bitBuf []byte
+	marks  []blockMark
 }
 
 // boundedReaderAt restricts reads to offsets below end.
@@ -81,31 +106,50 @@ func (b boundedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// decodeSegment decodes deflate blocks starting at startBit in marker mode,
-// stopping at the first block boundary at or after stopBit, or when a final
-// block is reached. maxOut limits the number of decoded symbols (0 disables).
-// When recordMarks is set, block boundary positions/offsets are recorded for
-// index checkpoint capture.
+// decodeSegment decodes a deflate segment into bytes, stopping at the first
+// block boundary at or after stopBit, or when a final block is reached.
+// maxOut limits the number of decoded bytes (0 disables). When recordMarks
+// is set, block boundary positions/offsets are recorded for index capture.
 func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool) *chunk {
-	ch := &chunk{startBit: startBit, markers: newMarkerBuffer(64 << 10)}
+	return decodeSegmentScratch(ra, size, startBit, stopBit, maxOut, recordMarks, nil)
+}
+
+// decodeSegmentScratch is decodeSegment with reusable per-worker scratch
+// buffers (may be nil).
+func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, recordMarks bool, sc *decodeScratch) *chunk {
+	ch := getChunk()
+	ch.startBit = startBit
+	ch.spans.spans = ch.spans.spans[:0]
+	var marks []blockMark
+	var bitBuf []byte
+	if sc != nil {
+		marks = sc.marks[:0]
+		bitBuf = sc.bitBuf
+	}
 	{
 		var b [1]byte
 		if n, err := ra.ReadAt(b[:], startBit>>3); n == 1 && err == nil {
 			ch.firstStored = (uint32(b[0])>>uint(startBit&7))&6 == 0
 		}
 	}
+	bw := &byteWriter{out: getOutBuf(64 << 10), maxOut: maxOut}
+	defer func() {
+		ch.out = bw.out
+		ch.spans = bw.spans
+	}()
+	br := newBitReaderBuf(ra, size, startBit, bitBuf)
 	inf := &inflater{
-		br:     newBitReader(ra, size, startBit),
-		marker: ch.markers,
-		maxOut: maxOut,
+		br: br,
+		bw: bw,
 	}
 	if err := inf.br.init(startBit); err != nil {
 		ch.err = err
+		ch.out = nil
 		return ch
 	}
 	for {
 		if recordMarks {
-			ch.marks = append(ch.marks, blockMark{bitPos: inf.br.bitPos, out: len(ch.markers.data)})
+			marks = append(marks, blockMark{bitPos: inf.br.bitPos, out: len(bw.out)})
 		}
 		if err := inf.nextBlock(); err != nil {
 			if errors.Is(err, io.EOF) {
@@ -124,5 +168,12 @@ func decodeSegment(ra io.ReaderAt, size, startBit, stopBit int64, maxOut int, re
 		}
 	}
 	ch.endBit = inf.br.bitPos
+	ch.marks = marks
+	if sc != nil {
+		sc.marks = marks
+		if cap(br.buf) > 0 {
+			sc.bitBuf = br.buf
+		}
+	}
 	return ch
 }

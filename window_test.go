@@ -44,12 +44,12 @@ func TestSparseUsedWindowEncoding(t *testing.T) {
 	for i := range window {
 		window[i] = byte(i*31 + 7)
 	}
-	mb := newMarkerBuffer(32)
-	mb.writeLiteral('A')
-	mb.writeLiteral('B')
-	mb.data = append(mb.data, uint16(markerBase+5), uint16(markerBase+100), uint16(markerBase+5), uint16(markerBase+20000))
-	mb.hasMarker = true
-	used := mb.usedWindowIndices()
+	var l spanList
+	l.add(markerSpan{dst: 2, win: 5, src: -1, length: 1})
+	l.add(markerSpan{dst: 3, win: 100, src: -1, length: 1})
+	l.add(markerSpan{dst: 4, win: 5, src: -1, length: 1})
+	l.add(markerSpan{dst: 5, win: 20000, src: -1, length: 1})
+	used := l.usedWindowIndices()
 	want := []uint16{5, 100, 20000}
 	if len(used) != len(want) {
 		t.Fatalf("usedWindowIndices = %v, want %v", used, want)
@@ -75,21 +75,21 @@ func TestSparseUsedWindowEncoding(t *testing.T) {
 			t.Fatalf("sparse window[%d] = %d, want %d", idx, sparse[idx], window[idx])
 		}
 	}
-	wantOut, err := mb.applyWindow(window, nil)
-	if err != nil {
+	out := make([]byte, 8)
+	l2 := spanList{spans: append([]markerSpan(nil), l.spans...)}
+	wantOut := append([]byte(nil), out...)
+	if err := l.patch(window, wantOut); err != nil {
 		t.Fatal(err)
 	}
-	gotOut, err := mb.applyWindow(sparse, nil)
-	if err != nil {
+	if err := l2.patch(sparse, out); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(gotOut, wantOut) {
+	if !bytes.Equal(out, wantOut) {
 		t.Fatal("marker resolution differs between dense and sparse windows")
 	}
-	// Empty marker buffer -> no used indices.
-	mb2 := newMarkerBuffer(4)
-	mb2.writeLiteral('Z')
-	if u := mb2.usedWindowIndices(); len(u) != 0 {
+	// Empty span list -> no used indices.
+	var empty spanList
+	if u := empty.usedWindowIndices(); len(u) != 0 {
 		t.Fatalf("usedWindowIndices on literals = %v", u)
 	}
 }

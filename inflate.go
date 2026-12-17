@@ -144,6 +144,10 @@ func newBitReader(src io.ReaderAt, size int64, bitPos int64) *bitReader {
 	return &bitReader{src: src, size: size, bitPos: bitPos}
 }
 
+func newBitReaderBuf(src io.ReaderAt, size int64, bitPos int64, buf []byte) *bitReader {
+	return &bitReader{src: src, size: size, bitPos: bitPos, buf: buf}
+}
+
 func (br *bitReader) byteAt(off int64) (byte, error) {
 	if off < br.bufOff || off >= br.bufOff+int64(br.bufLen) {
 		if off < 0 || (br.size >= 0 && off >= br.size) {
@@ -151,6 +155,11 @@ func (br *bitReader) byteAt(off int64) (byte, error) {
 		}
 		if br.buf == nil {
 			br.buf = make([]byte, 64<<10)
+		} else if len(br.buf) != 64<<10 {
+			br.buf = br.buf[:cap(br.buf)]
+			if len(br.buf) < 64<<10 {
+				br.buf = make([]byte, 64<<10)
+			}
 		}
 		n, err := br.src.ReadAt(br.buf, off)
 		if n == 0 {
@@ -415,9 +424,10 @@ type inflater struct {
 	emitted  int64              // bytes handed to sink
 	err      error
 
-	// Marker output mode (parallel speculative chunks). When marker != nil
-	// the dictionary is bypassed and symbols are written into marker.data.
-	marker *markerBuffer
+	// Byte output mode (parallel speculative chunks). When bw != nil the
+	// dictionary is bypassed and output is written into bw.out with window
+	// references recorded as spans.
+	bw     *byteWriter
 	maxOut int
 }
 
@@ -591,9 +601,9 @@ func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
 		var n uint
 		switch {
 		case v < 256:
-			if f.marker != nil {
-				f.marker.writeLiteral(byte(v))
-				if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+			if f.bw != nil {
+				f.bw.literal(byte(v))
+				if f.bw.maxOutReached() {
 					return ErrTooLarge
 				}
 			} else {
@@ -671,11 +681,11 @@ func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
 		default:
 			return flate.CorruptInputError(f.br.nextSrc)
 		}
-		if f.marker != nil {
-			if err := f.marker.copyMatch(dist, length); err != nil {
+		if f.bw != nil {
+			if err := f.bw.copyMatch(dist, length); err != nil {
 				return err
 			}
-			if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+			if f.bw.maxOutReached() {
 				return ErrTooLarge
 			}
 			continue
@@ -724,16 +734,16 @@ func (f *inflater) dataBlock() error {
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
 	remaining := n
-	if f.marker != nil {
+	if f.bw != nil {
 		for remaining > 0 {
 			b, err := f.br.readBits(8)
 			if err != nil {
 				return err
 			}
-			f.marker.writeLiteral(byte(b))
+			f.bw.literal(byte(b))
 			remaining--
 		}
-		if f.maxOut > 0 && len(f.marker.data) > f.maxOut {
+		if f.bw.maxOutReached() {
 			return ErrTooLarge
 		}
 		return nil

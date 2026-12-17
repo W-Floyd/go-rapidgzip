@@ -49,11 +49,12 @@ type parDecoder struct {
 	lastPoint int64
 	needFirst bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	chCh   chan *parTask
-	closed bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	chCh          chan *parTask
+	closed        bool
+	serialScratch decodeScratch
 
 	started      bool
 	finished     bool
@@ -188,6 +189,7 @@ func parMaxOut(opts Options) int {
 
 func (d *parDecoder) worker() {
 	defer d.wg.Done()
+	sc := &decodeScratch{}
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -197,14 +199,14 @@ func (d *parDecoder) worker() {
 				return
 			}
 			if !t.cancelled.Load() {
-				d.runTask(t)
+				d.runTask(t, sc)
 			}
 			close(t.done)
 		}
 	}
 }
 
-func (d *parDecoder) runTask(t *parTask) {
+func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	start := t.startBit
 	if !t.exact {
 		var ok bool
@@ -216,7 +218,7 @@ func (d *parDecoder) runTask(t *parTask) {
 	if t.cancelled.Load() {
 		return
 	}
-	t.ch = decodeSegment(d.ra, d.size, start, t.stopBit, d.maxOut, d.keepIndex)
+	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, d.maxOut, d.keepIndex, sc)
 	t.ch.finalizeOutput()
 }
 
@@ -227,6 +229,8 @@ func (d *parDecoder) stop() {
 	d.closed = true
 	d.cancel()
 	d.wg.Wait()
+	putOutBuf(d.prevOut)
+	d.prevOut = nil
 }
 
 func (d *parDecoder) gridBit(g int) int64 {
@@ -357,13 +361,13 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 				return nil, io.EOF
 			}
 			b := d.blocks[g]
-			ch = decodeSegment(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, d.maxOut, d.keepIndex)
+			ch = decodeSegmentScratch(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, d.maxOut, d.keepIndex, &d.serialScratch)
 		} else {
 			stopBit := d.gridBit(g + 1)
 			if d.size >= 0 && stopBit > d.size*8 {
 				stopBit = d.size * 8
 			}
-			ch = decodeSegment(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex)
+			ch = decodeSegmentScratch(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex, &d.serialScratch)
 		}
 		if ch.err != nil {
 			return nil, ch.err
@@ -432,33 +436,31 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	// so its backing buffer can be recycled now.
 	putOutBuf(d.prevOut)
 	d.prevOut = nil
-	var out []byte
-	if ch.markers == nil {
-		// finalizeOutput already converted and released the buffer.
-		out = ch.out
-	} else if ch.markers.hasMarkers() {
+	defer func() {
+		ch.out = nil
+		releaseChunk(ch)
+	}()
+	out := ch.out
+	hasSpans := len(ch.spans.spans) != 0
+	if hasSpans {
 		if d.bgzf {
+			putOutBuf(out)
 			return nil, fmt.Errorf("%w: BGZF block references previous block", ErrCorrupt)
 		}
-		var err error
-		out, err = ch.markers.applyWindow(d.hist, nil)
-		if err != nil {
+		if err := ch.spans.patch(d.hist, out); err != nil {
+			putOutBuf(out)
 			return nil, err
 		}
-		releaseMarkerBuffer(ch.markers)
-	} else {
-		out = make([]byte, len(ch.markers.data))
-		for i, v := range ch.markers.data {
-			if v >= 256 {
-				return nil, fmt.Errorf("%w: invalid symbol %d", ErrCorrupt, v)
+	}
+	var used []uint16
+	if d.keepIndex && d.ix != nil && d.opts.SparseWindows && hasSpans {
+		for _, mk := range ch.marks {
+			absUnc := d.curUnc + int64(mk.out)
+			if (d.needFirst || absUnc-d.lastPoint >= d.spacing) && !d.needFirst && mk.out == 0 {
+				used = ch.spans.usedWindowIndices()
+				break
 			}
-			out[i] = byte(v)
 		}
-		if d.verifyCRC {
-			ch.outCRC = crc32.ChecksumIEEE(out)
-		}
-		releaseMarkerBuffer(ch.markers)
-		ch.markers = nil
 	}
 	if d.keepIndex && d.ix != nil {
 		for _, mk := range ch.marks {
@@ -471,10 +473,8 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 				addCheckpoint(d.ix, mk.bitPos, absUnc, win)
 				// Only a checkpoint at exactly the chunk start has a window
 				// whose marker usage is fully described by this chunk.
-				if d.opts.SparseWindows && !d.needFirst && mk.out == 0 {
-					if used := ch.markers.usedWindowIndices(); len(used) > 0 {
-						d.ix.Points[len(d.ix.Points)-1].UsedWindow = used
-					}
+				if d.opts.SparseWindows && !d.needFirst && mk.out == 0 && len(used) > 0 {
+					d.ix.Points[len(d.ix.Points)-1].UsedWindow = used
 				}
 				d.needFirst = false
 				d.lastPoint = absUnc
@@ -483,7 +483,7 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	}
 	if d.verifyCRC {
 		chunkCRC := ch.outCRC
-		if ch.markers != nil {
+		if hasSpans || !ch.crcReady {
 			chunkCRC = crc32.ChecksumIEEE(out)
 		}
 		d.memberCrc = crc32Combine(d.memberCrc, chunkCRC, int64(len(out)))

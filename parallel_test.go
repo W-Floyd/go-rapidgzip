@@ -107,10 +107,10 @@ func TestMarkerDecodeAndWindow(t *testing.T) {
 			} else {
 				win = payload[:start]
 			}
-			got, err := ch.markers.applyWindow(win, nil)
-			if err != nil {
-				t.Fatalf("level %d bit %d: applyWindow: %v", level, b.bitPos, err)
+			if err := ch.spans.patch(win, ch.out); err != nil {
+				t.Fatalf("level %d bit %d: patch: %v", level, b.bitPos, err)
 			}
+			got := ch.out
 			// Compare against the payload bytes from this block onward, up
 			// to the amount decoded.
 			endBlock := len(bs)

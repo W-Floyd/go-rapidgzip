@@ -132,22 +132,6 @@ func decompressWindow(b []byte, windowSize int) ([]byte, error) {
 	return b, nil
 }
 
-// usedWindowIndices returns the sorted unique window indices referenced by
-// markers in m.data. It is empty when the buffer has no markers.
-func (m *markerBuffer) usedWindowIndices() []uint16 {
-	if m == nil || !m.hasMarkers() {
-		return nil
-	}
-	var used []uint16
-	for _, v := range m.data {
-		if v >= markerBase {
-			used = append(used, v-markerBase)
-		}
-	}
-	slices.Sort(used)
-	return slices.Compact(used)
-}
-
 // WindowAt returns the dense window for point i, decoding compressed storage
 // if needed. It returns nil for a windowless point.
 func (ix *Index) WindowAt(i int) ([]byte, error) {

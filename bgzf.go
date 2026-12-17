@@ -121,6 +121,7 @@ func verifyBGZFBlock(ra io.ReaderAt, defOff, end int64) (int64, error) {
 		return 0, fmt.Errorf("%w: BGZF block too short", ErrCorrupt)
 	}
 	ch := decodeSegment(ra, end-8, defOff*8, 0, 0, false)
+	defer releaseChunk(ch)
 	if ch.err != nil {
 		return 0, fmt.Errorf("%w: BGZF block: %v", ErrCorrupt, ch.err)
 	}
@@ -130,17 +131,10 @@ func verifyBGZFBlock(ra io.ReaderAt, defOff, end int64) (int64, error) {
 	if (ch.endBit+7)/8 != end-8 {
 		return 0, fmt.Errorf("%w: BGZF block deflate stream ends at %d, want trailer at %d", ErrCorrupt, (ch.endBit+7)/8, end-8)
 	}
-	if ch.markers.hasMarkers() {
+	if len(ch.spans.spans) != 0 {
 		return 0, fmt.Errorf("%w: BGZF block references previous window", ErrCorrupt)
 	}
-	out := make([]byte, len(ch.markers.data))
-	for i, v := range ch.markers.data {
-		if v >= 256 {
-			return 0, fmt.Errorf("%w: invalid symbol %d", ErrCorrupt, v)
-		}
-		out[i] = byte(v)
-	}
-	releaseMarkerBuffer(ch.markers)
+	out := ch.out
 	var foot [8]byte
 	if _, err := ra.ReadAt(foot[:], end-8); err != nil {
 		return 0, io.ErrUnexpectedEOF
