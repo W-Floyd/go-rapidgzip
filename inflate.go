@@ -8,6 +8,7 @@ package gzip
 
 import (
 	"compress/flate"
+	"encoding/binary"
 	"io"
 	"math/bits"
 )
@@ -18,7 +19,7 @@ const (
 	maxNumDist        = 30
 	numCodes          = 19
 	maxMatchOffset    = 1 << 15
-	huffmanChunkBits  = 9
+	huffmanChunkBits  = 11
 	huffmanNumChunks  = 1 << huffmanChunkBits
 	huffmanCountMask  = 15
 	huffmanValueShift = 4
@@ -133,7 +134,7 @@ type bitReader struct {
 	buf     []byte
 	bufOff  int64
 	bufLen  int
-	b       uint32
+	b       uint64
 	nb      uint
 	bitPos  int64 // absolute bit position of the low bit in b
 	nextSrc int64 // next whole source byte to load into b
@@ -179,18 +180,34 @@ func (br *bitReader) init(p int64) error {
 	if err != nil {
 		return err
 	}
-	br.b = uint32(c) >> shift
+	br.b = uint64(c) >> shift
 	br.nb = 8 - shift
 	br.nextSrc = byteIdx + 1
 	return nil
 }
 
 func (br *bitReader) moreBits() error {
+	return br.fill()
+}
+
+// fill adds source bytes to the bit accumulator. When at least four buffered
+// bytes are available it loads them as one little-endian word; otherwise it
+// falls back to a single byte from nextByte (which refills the buffer).
+func (br *bitReader) fill() error {
+	if br.nb < 32 {
+		off := br.nextSrc - br.bufOff
+		if off >= 0 && off+4 <= int64(br.bufLen) {
+			br.b |= uint64(binary.LittleEndian.Uint32(br.buf[off:])) << br.nb
+			br.nextSrc += 4
+			br.nb += 32
+			return nil
+		}
+	}
 	c, err := br.nextByte()
 	if err != nil {
 		return err
 	}
-	br.b |= uint32(c) << br.nb
+	br.b |= uint64(c) << br.nb
 	br.nb += 8
 	return nil
 }
@@ -230,7 +247,7 @@ func (br *bitReader) readBits(n uint) (uint32, error) {
 	}
 	v := br.b & (1<<n - 1)
 	br.consume(n)
-	return v, nil
+	return uint32(v), nil
 }
 
 func (br *bitReader) alignToByte() {
@@ -240,42 +257,36 @@ func (br *bitReader) alignToByte() {
 }
 
 func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
-	n := uint(h.min)
-	nb, b := br.nb, br.b
 	for {
-		for nb < n {
-			off := br.nextSrc - br.bufOff
-			if uint64(off) >= uint64(br.bufLen) {
-				c, err := br.nextByteSlow()
-				if err != nil {
-					br.b = b
-					br.nb = nb
+		if br.nb < uint(h.min) {
+			if err := br.fill(); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		chunk := h.chunks[br.b&(huffmanNumChunks-1)]
+		n := uint(chunk & huffmanCountMask)
+		if n > huffmanChunkBits {
+			if br.nb <= huffmanChunkBits {
+				if err := br.fill(); err != nil {
 					return 0, err
 				}
-				b |= uint32(c) << (nb & 31)
-				nb += 8
 				continue
 			}
-			br.nextSrc++
-			b |= uint32(br.buf[off]) << (nb & 31)
-			nb += 8
-		}
-		chunk := h.chunks[b&(huffmanNumChunks-1)]
-		n = uint(chunk & huffmanCountMask)
-		if n > huffmanChunkBits {
-			chunk = h.links[chunk>>huffmanValueShift][(b>>huffmanChunkBits)&h.linkMask]
+			chunk = h.links[chunk>>huffmanValueShift][(br.b>>huffmanChunkBits)&uint64(h.linkMask)]
 			n = uint(chunk & huffmanCountMask)
 		}
-		if n <= nb {
-			if n == 0 {
-				br.b = b
-				br.nb = nb
-				return 0, flate.CorruptInputError(br.nextSrc)
-			}
-			br.b = b >> (n & 31)
-			br.nb = nb - n
+		if n == 0 {
+			return 0, flate.CorruptInputError(br.nextSrc)
+		}
+		if n <= br.nb {
+			br.b >>= n
+			br.nb -= n
 			br.bitPos += int64(n)
 			return int(chunk >> huffmanValueShift), nil
+		}
+		if err := br.fill(); err != nil {
+			return 0, err
 		}
 	}
 }
@@ -548,7 +559,7 @@ func (f *inflater) readHuffman() error {
 				return err
 			}
 		}
-		rep += int(f.br.b & uint32(1<<nb-1))
+		rep += int(f.br.b & (1<<nb - 1))
 		f.br.consume(nb)
 		if i+rep > n {
 			return flate.CorruptInputError(f.br.nextSrc)
