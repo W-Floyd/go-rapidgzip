@@ -24,6 +24,10 @@ const (
 	huffmanNumChunks  = 1 << huffmanChunkBits
 	huffmanCountMask  = 15
 	huffmanValueShift = 4
+
+	// litFlag marks primary-table entries that decode a literal, so the
+	// fast loops test for one with a sign check.
+	litFlag = 1 << 31
 )
 
 var codeOrder = [...]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
@@ -101,6 +105,9 @@ func (h *huffmanDecoder) init(lengths []int, kind int) bool {
 		reverse := int(bits.Reverse16(uint16(code)))
 		reverse >>= uint(16 - n)
 		if n <= huffmanChunkBits {
+			if kind == symLitLen && i < 256 {
+				chunk |= litFlag
+			}
 			for off := reverse; off < len(h.chunks); off += 1 << uint(n) {
 				h.chunks[off] = chunk
 			}
@@ -383,7 +390,7 @@ func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
 			br.b >>= n
 			br.nb -= n
 			br.bitPos += int64(n)
-			return int(chunk >> huffmanValueShift), nil
+			return int((chunk &^ litFlag) >> huffmanValueShift), nil
 		}
 		if err := br.fill(); err != nil {
 			return 0, err
@@ -920,6 +927,39 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 		nb += take * 8
 
 		e := hl.chunks[b&(huffmanNumChunks-1)]
+		if int32(e) < 0 {
+			// Up to five root-table literals (<= 11 bits each) fit the
+			// refill: nb >= 56 here. The loop top leaves room for them.
+			out = append(out, byte(e>>huffmanValueShift))
+			n := uint(e & huffmanCountMask)
+			b >>= n
+			nb -= n
+			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+				out = append(out, byte(e>>huffmanValueShift))
+				n = uint(e & huffmanCountMask)
+				b >>= n
+				nb -= n
+				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+					out = append(out, byte(e>>huffmanValueShift))
+					n = uint(e & huffmanCountMask)
+					b >>= n
+					nb -= n
+					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+						out = append(out, byte(e>>huffmanValueShift))
+						n = uint(e & huffmanCountMask)
+						b >>= n
+						nb -= n
+						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+							out = append(out, byte(e>>huffmanValueShift))
+							n = uint(e & huffmanCountMask)
+							b >>= n
+							nb -= n
+						}
+					}
+				}
+			}
+			continue
+		}
 		n := uint(e & huffmanCountMask)
 		if n > huffmanChunkBits {
 			e = hl.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hl.linkMask)]
@@ -934,22 +974,6 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 		v := e >> huffmanValueShift
 		if v < 256 {
 			out = append(out, byte(v))
-			// Up to two more literals from the primary table (<= 11 bits
-			// each) fit the refill: nb >= 41 here.
-			e = hl.chunks[b&(huffmanNumChunks-1)]
-			n = uint(e & huffmanCountMask)
-			if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 {
-				b >>= n
-				nb -= n
-				out = append(out, byte(v))
-				e = hl.chunks[b&(huffmanNumChunks-1)]
-				n = uint(e & huffmanCountMask)
-				if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 {
-					b >>= n
-					nb -= n
-					out = append(out, byte(v))
-				}
-			}
 			continue
 		}
 		if v == 256 {
@@ -1032,8 +1056,9 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 	return done, err
 }
 
-// fastDict is fastBytes for dictionary output: literals and matches that
-// fit before the ring's end are written inline, the rest go through copyDict.
+// fastDict is fastBytes for dictionary output. It stops fastDictSlack bytes
+// short of the ring's end, so every symbol it decodes fits before the end
+// with room for word-copy overshoot; the checked loop finishes the lap.
 func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	br, dd := f.br, &f.dict
 	buf := br.buf[:br.bufLen]
@@ -1044,16 +1069,52 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	b, nb := br.b, br.nb
 	hist := dd.hist
 	wrPos := dd.wrPos
-	if wrPos >= len(hist) {
-		return false, nil
-	}
-	for off+8 <= len(buf) {
+	limit := len(hist) - fastDictSlack
+	for off+8 <= len(buf) && wrPos <= limit {
 		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
 		take := (63 - nb) >> 3
 		off += int(take)
 		nb += take * 8
 
 		e := hl.chunks[b&(huffmanNumChunks-1)]
+		if int32(e) < 0 {
+			// Up to five root-table literals (<= 11 bits each) fit the
+			// refill: nb >= 56 here.
+			hist[wrPos] = byte(e >> huffmanValueShift)
+			n := uint(e & huffmanCountMask)
+			b >>= n
+			nb -= n
+			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+				hist[wrPos+1] = byte(e >> huffmanValueShift)
+				n = uint(e & huffmanCountMask)
+				b >>= n
+				nb -= n
+				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+					hist[wrPos+2] = byte(e >> huffmanValueShift)
+					n = uint(e & huffmanCountMask)
+					b >>= n
+					nb -= n
+					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+						hist[wrPos+3] = byte(e >> huffmanValueShift)
+						n = uint(e & huffmanCountMask)
+						b >>= n
+						nb -= n
+						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+							hist[wrPos+4] = byte(e >> huffmanValueShift)
+							n = uint(e & huffmanCountMask)
+							b >>= n
+							nb -= n
+							wrPos++
+						}
+						wrPos++
+					}
+					wrPos++
+				}
+				wrPos++
+			}
+			wrPos++
+			continue
+		}
 		n := uint(e & huffmanCountMask)
 		if n > huffmanChunkBits {
 			e = hl.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hl.linkMask)]
@@ -1069,32 +1130,6 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		if v < 256 {
 			hist[wrPos] = byte(v)
 			wrPos++
-			e = hl.chunks[b&(huffmanNumChunks-1)]
-			n = uint(e & huffmanCountMask)
-			if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 && wrPos < len(hist) {
-				b >>= n
-				nb -= n
-				hist[wrPos] = byte(v)
-				wrPos++
-				e = hl.chunks[b&(huffmanNumChunks-1)]
-				n = uint(e & huffmanCountMask)
-				if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 && wrPos < len(hist) {
-					b >>= n
-					nb -= n
-					hist[wrPos] = byte(v)
-					wrPos++
-				}
-			}
-			if wrPos == len(hist) {
-				dd.wrPos = wrPos
-				br.b, br.nb = b, nb
-				br.nextSrc = br.bufOff + int64(off)
-				err = f.flushMid()
-				wrPos = dd.wrPos
-				if err != nil {
-					break
-				}
-			}
 			continue
 		}
 		if v == 256 {
@@ -1128,35 +1163,48 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		b >>= eb
 		nb -= eb
 
-		if src, end := wrPos-dist, wrPos+length; src >= 0 && end < len(hist) {
-			// lzCopy inlined by hand, as in fastBytes.
-			o := hist[:end+8]
-			switch {
-			case dist >= 8:
-				for i := 0; i < length; i += 8 {
-					binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
-				}
-			case dist == 1:
-				w := uint64(o[src]) * 0x0101010101010101
-				for i := 0; i < length; i += 8 {
-					binary.LittleEndian.PutUint64(o[wrPos+i:], w)
-				}
-			default:
-				for filled := copy(hist[wrPos:end], hist[src:wrPos]); filled < length; {
-					filled += copy(hist[wrPos+filled:end], hist[wrPos:wrPos+filled])
-				}
+		src, end := wrPos-dist, wrPos+length
+		if src < 0 && dd.full && src+len(hist)+length <= len(hist) {
+			// The source sits whole at the ring's end, more than length bytes
+			// past the destination, so a forward word copy never reads bytes
+			// it wrote.
+			src += len(hist)
+			o := hist[:cap(hist)]
+			for i := 0; i < length; i += 8 {
+				binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
 			}
 			wrPos = end
 			continue
 		}
-		dd.wrPos = wrPos
-		br.b, br.nb = b, nb
-		br.nextSrc = br.bufOff + int64(off)
-		err = f.copyDict(dist, length)
-		wrPos = dd.wrPos
-		if err != nil {
-			break
+		if src < 0 {
+			dd.wrPos = wrPos
+			br.b, br.nb = b, nb
+			br.nextSrc = br.bufOff + int64(off)
+			err = f.copyDict(dist, length)
+			wrPos = dd.wrPos
+			if err != nil {
+				break
+			}
+			continue
 		}
+		// lzCopy inlined by hand, as in fastBytes.
+		o := hist[:end+8]
+		switch {
+		case dist >= 8:
+			for i := 0; i < length; i += 8 {
+				binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+			}
+		case dist == 1:
+			w := uint64(o[src]) * 0x0101010101010101
+			for i := 0; i < length; i += 8 {
+				binary.LittleEndian.PutUint64(o[wrPos+i:], w)
+			}
+		default:
+			for filled := copy(hist[wrPos:end], hist[src:wrPos]); filled < length; {
+				filled += copy(hist[wrPos+filled:end], hist[wrPos:wrPos+filled])
+			}
+		}
+		wrPos = end
 	}
 	br.b = b & (1<<nb - 1)
 	br.nb = nb
@@ -1168,6 +1216,9 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 	}
 	return done, err
 }
+
+// fastDictSlack is the longest match plus a word of copy overshoot.
+const fastDictSlack = 258 + 8
 
 var errCorrupt = errors.New("corrupt")
 
