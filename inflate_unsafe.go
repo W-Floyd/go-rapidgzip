@@ -72,9 +72,11 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
-		v := e >> huffmanValueShift
+		saved := b
+		t := uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		v := e >> huffmanValueShift & valueMask
 		if v < 256 {
 			ustore8(hist, wrPos, byte(v))
 			wrPos++
@@ -89,9 +91,7 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 			break
 		}
 		eb := uint(v>>9) & 7
-		length := int(v&511) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		length := int(v&511) + int(saved>>n&(1<<eb-1))
 
 		e = hd.chunks[b&(huffmanNumChunks-1)]
 		n = uint(e & huffmanCountMask)
@@ -99,17 +99,17 @@ func (f *inflater) fastDictUnsafe(hl, hd *huffmanDecoder) (done bool, err error)
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		dv := e >> huffmanValueShift
+		dv := e >> huffmanValueShift & valueMask
 		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
+		saved = b
+		t = uint(e >> totalShift)
+		b >>= t
+		nb -= t
 		eb = uint(dv >> 15)
-		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		dist := int(dv&0x7fff) + int(saved>>n&(1<<eb-1))
 
 		src, end := wrPos-dist, wrPos+length
 		if src < 0 && dd.full && src+len(hist)+length <= len(hist) {
@@ -239,9 +239,11 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
-		v := e >> huffmanValueShift
+		saved := b
+		t := uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		v := e >> huffmanValueShift & valueMask
 		if v < 256 {
 			out = append(out, byte(v))
 			continue
@@ -255,9 +257,7 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 			break
 		}
 		eb := uint(v>>9) & 7
-		length := int(v&511) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		length := int(v&511) + int(saved>>n&(1<<eb-1))
 
 		e = hd.chunks[b&(huffmanNumChunks-1)]
 		n = uint(e & huffmanCountMask)
@@ -265,17 +265,17 @@ func (f *inflater) fastBytesUnsafe(hl, hd *huffmanDecoder) (done bool, err error
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		dv := e >> huffmanValueShift
+		dv := e >> huffmanValueShift & valueMask
 		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
+		saved = b
+		t = uint(e >> totalShift)
+		b >>= t
+		nb -= t
 		eb = uint(dv >> 15)
-		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		dist := int(dv&0x7fff) + int(saved>>n&(1<<eb-1))
 
 		pos := len(out)
 		src := pos - dist

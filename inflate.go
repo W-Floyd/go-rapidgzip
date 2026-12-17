@@ -28,6 +28,11 @@ const (
 	// litFlag marks primary-table entries that decode a literal, so the
 	// fast loops test for one with a sign check.
 	litFlag = 1 << 31
+
+	// Symbol entries keep the code length plus the symbol's extra bits at
+	// totalShift, so the fast loops consume both with one shift.
+	totalShift = 24
+	valueMask  = 1<<(totalShift-huffmanValueShift) - 1
 )
 
 var codeOrder = [...]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
@@ -101,7 +106,8 @@ func (h *huffmanDecoder) init(lengths []int, kind int) bool {
 		}
 		code := nextcode[n]
 		nextcode[n]++
-		chunk := uint32(symValue(kind, i)<<huffmanValueShift | n)
+		v := symValue(kind, i)
+		chunk := uint32(v<<huffmanValueShift | n | (n+symExtra(kind, v))<<totalShift)
 		reverse := int(bits.Reverse16(uint16(code)))
 		reverse >>= uint(16 - n)
 		if n <= huffmanChunkBits {
@@ -165,6 +171,17 @@ var (
 	lengthExtra = [29]uint8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0}
 	distBase    = [30]uint16{1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577}
 )
+
+// symExtra is the number of extra bits after a symbol with value v.
+func symExtra(kind, v int) int {
+	switch {
+	case kind == symLitLen && v&lenFlag != 0:
+		return v >> 9 & 7
+	case kind == symDist:
+		return v >> 15
+	}
+	return 0
+}
 
 func symValue(kind, sym int) int {
 	switch kind {
@@ -408,7 +425,7 @@ func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
 			br.b >>= n
 			br.nb -= n
 			br.bitPos += int64(n)
-			return int((chunk &^ litFlag) >> huffmanValueShift), nil
+			return int(chunk >> huffmanValueShift & valueMask), nil
 		}
 		if err := br.fill(); err != nil {
 			return 0, err
@@ -997,9 +1014,11 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
-		v := e >> huffmanValueShift
+		saved := b
+		t := uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		v := e >> huffmanValueShift & valueMask
 		if v < 256 {
 			out = append(out, byte(v))
 			continue
@@ -1013,9 +1032,7 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			break
 		}
 		eb := uint(v>>9) & 7
-		length := int(v&511) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		length := int(v&511) + int(saved>>n&(1<<eb-1))
 
 		e = hd.chunks[b&(huffmanNumChunks-1)]
 		n = uint(e & huffmanCountMask)
@@ -1023,17 +1040,17 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		dv := e >> huffmanValueShift
+		dv := e >> huffmanValueShift & valueMask
 		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
+		saved = b
+		t = uint(e >> totalShift)
+		b >>= t
+		nb -= t
 		eb = uint(dv >> 15)
-		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		dist := int(dv&0x7fff) + int(saved>>n&(1<<eb-1))
 
 		pos := len(out)
 		src := pos - dist
@@ -1156,9 +1173,11 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
-		v := e >> huffmanValueShift
+		saved := b
+		t := uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		v := e >> huffmanValueShift & valueMask
 		if v < 256 {
 			store8(hist, wrPos, byte(v))
 			wrPos++
@@ -1173,9 +1192,7 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			break
 		}
 		eb := uint(v>>9) & 7
-		length := int(v&511) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		length := int(v&511) + int(saved>>n&(1<<eb-1))
 
 		e = hd.chunks[b&(huffmanNumChunks-1)]
 		n = uint(e & huffmanCountMask)
@@ -1183,17 +1200,17 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
 			n = uint(e & huffmanCountMask)
 		}
-		dv := e >> huffmanValueShift
+		dv := e >> huffmanValueShift & valueMask
 		if n == 0 || dv&0x7fff == 0 {
 			err = errCorrupt
 			break
 		}
-		b >>= n
-		nb -= n
+		saved = b
+		t = uint(e >> totalShift)
+		b >>= t
+		nb -= t
 		eb = uint(dv >> 15)
-		dist := int(dv&0x7fff) + int(b&(1<<eb-1))
-		b >>= eb
-		nb -= eb
+		dist := int(dv&0x7fff) + int(saved>>n&(1<<eb-1))
 
 		src, end := wrPos-dist, wrPos+length
 		if src < 0 && dd.full && src+len(hist)+length <= len(hist) {
