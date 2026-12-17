@@ -24,6 +24,7 @@ type parTask struct {
 	searchLimit int64 // grid line to end candidate search (exclusive)
 	stopBit     int64 // decode until block boundary >= stopBit (0 = none)
 	targetOut   int   // stop at first block boundary with at least this many bytes
+	hintTarget  int   // resolved chunk target for output buffer sizing
 	cancelled   atomic.Bool
 	ch          *chunk
 }
@@ -294,7 +295,10 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if t.cancelled.Load() {
 		return
 	}
-	hintTarget := d.opts.ChunkSize
+	hintTarget := t.hintTarget
+	if hintTarget <= 0 {
+		hintTarget = d.opts.ChunkSize
+	}
 	if d.autoChunk && hintTarget < autoChunkMax {
 		hintTarget = autoChunkMax
 	}
@@ -388,6 +392,7 @@ func (d *parDecoder) scheduleAhead() {
 			if d.autoChunk {
 				t.targetOut = min(autoChunkProbe, d.opts.ChunkSize)
 			}
+			t.hintTarget = d.opts.ChunkSize
 			d.pendingTasks[g] = t
 			select {
 			case d.chCh <- t:
@@ -410,6 +415,7 @@ func (d *parDecoder) scheduleAhead() {
 		t.stopBit = pNext
 		t.searchBit = pStart
 		t.searchLimit = pNext
+		t.hintTarget = d.opts.ChunkSize
 		d.pendingTasks[g] = t
 		select {
 		case d.chCh <- t:
@@ -591,8 +597,9 @@ func (d *parDecoder) resolveAutoTarget(bits, unc int64) {
 	}
 	target := resolveAutoChunk(d.workers, estUnc, d.opts.ChunkSize, ratio, true)
 	if target != d.opts.ChunkSize {
+		// maxOut stays at the autoChunkMax guard computed at construction so
+		// worker goroutines never observe a changing cap.
 		d.opts.ChunkSize = target
-		d.maxOut = parMaxOutAuto(d.opts, true)
 	}
 }
 
