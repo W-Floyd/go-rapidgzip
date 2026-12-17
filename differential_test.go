@@ -109,7 +109,7 @@ func buildBGZF(t *testing.T, payload []byte, block int) []byte {
 func TestDifferentialMatrix(t *testing.T) {
 	cases := buildDifferentialCases(t)
 	workers := []int{1, 2, 4, 8}
-	chunkSizes := []int{0, 256 << 10, 1 << 20, 4 << 20}
+	chunkSizes := []int{0, 128 << 10, 256 << 10, 1 << 20, 4 << 20}
 
 	for _, tc := range cases {
 		// Reference: stdlib decode.
@@ -144,6 +144,14 @@ func TestDifferentialMatrix(t *testing.T) {
 					t.Fatalf("%s w%d cs%d: mismatch got %d want %d", tc.name, ws, cs, len(got), len(tc.want))
 				}
 			}
+		}
+		// Tight lookahead at 8 workers.
+		got, err := readWithWorkers(t, tc.comp, 8, WithReadAhead(1))
+		if err != nil {
+			t.Fatalf("%s w8 readahead1: %v", tc.name, err)
+		}
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s w8 readahead1: mismatch got %d want %d", tc.name, len(got), len(tc.want))
 		}
 	}
 }
