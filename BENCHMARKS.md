@@ -6,17 +6,18 @@ Run `./scripts/update-benchmarks.sh` to regenerate this section.
 - Go: `go version go1.27.4 darwin/arm64`
 - Platform: `darwin/arm64`
 - CPU: Apple M4 Max
-- `-benchtime=1s -count=1`
+- `-benchtime=2s -count=1`
 
 | benchmark | ns/op | MB/s | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: |
-| BenchmarkStdlibGzipDecode | 20558852 | 408.03 | 181471 | 1395 |
-| BenchmarkStdlibFlateDecode | 20412806 | 410.95 | 180674 | 1394 |
-| BenchmarkSequentialDecode | 18016126 | 465.62 | 7003576 | 328 |
-| BenchmarkParallelDecode | 44780665 | 187.33 | 143920461 | 313 |
-| BenchmarkIndexedReadAt | 59333 | 1104.54 | 145885 | 1 |
-| BenchmarkParallelDecodeFile | 36070247 | 232.56 | 75836776 | 195 |
+| BenchmarkStdlibGzipDecode | 19642225 | 427.07 | 181310 | 1395 |
+| BenchmarkStdlibFlateDecode | 19124074 | 438.64 | 180620 | 1394 |
+| BenchmarkSequentialDecode | 17020216 | 492.86 | 7003494 | 328 |
+| BenchmarkParallelDecode | 28957132 | 289.69 | 143836366 | 315 |
+| BenchmarkIndexedReadAt | 58741 | 1115.67 | 149040 | 1 |
+| BenchmarkParallelDecodeFile | 28434344 | 295.02 | 81818224 | 192 |
 <!-- BENCHMARKS:END -->
+
 
 
 
