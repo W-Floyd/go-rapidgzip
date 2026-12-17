@@ -861,13 +861,21 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 		v := e >> huffmanValueShift
 		if v < 256 {
 			out = append(out, byte(v))
-			// A second literal needs at most 15 more bits: nb >= 41 here.
+			// Up to two more literals from the primary table (<= 11 bits
+			// each) fit the refill: nb >= 41 here.
 			e = hl.chunks[b&(huffmanNumChunks-1)]
 			n = uint(e & huffmanCountMask)
 			if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 {
 				b >>= n
 				nb -= n
 				out = append(out, byte(v))
+				e = hl.chunks[b&(huffmanNumChunks-1)]
+				n = uint(e & huffmanCountMask)
+				if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 {
+					b >>= n
+					nb -= n
+					out = append(out, byte(v))
+				}
 			}
 			continue
 		}
@@ -995,6 +1003,14 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 				nb -= n
 				hist[wrPos] = byte(v)
 				wrPos++
+				e = hl.chunks[b&(huffmanNumChunks-1)]
+				n = uint(e & huffmanCountMask)
+				if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 && wrPos < len(hist) {
+					b >>= n
+					nb -= n
+					hist[wrPos] = byte(v)
+					wrPos++
+				}
 			}
 			if wrPos == len(hist) {
 				dd.wrPos = wrPos
