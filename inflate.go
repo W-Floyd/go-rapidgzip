@@ -9,6 +9,7 @@ package gzip
 import (
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/bits"
 )
@@ -116,7 +117,7 @@ func (h *huffmanDecoder) init(lengths []int) bool {
 	return true
 }
 
-var fixedHuffmanDecoder huffmanDecoder
+var fixedHuffmanDecoder, fixedDistDecoder huffmanDecoder
 
 func init() {
 	var bits [288]int
@@ -133,6 +134,34 @@ func init() {
 		bits[i] = 8
 	}
 	fixedHuffmanDecoder.init(bits[:])
+	// Distance codes 30 and 31 complete the 5-bit code; decoding rejects them.
+	for i := range 32 {
+		bits[i] = 5
+	}
+	fixedDistDecoder.init(bits[:32])
+}
+
+// lengthTab and distTab hold base<<8 | extra bits for length symbols
+// 257..285 and distance symbols 0..29.
+var lengthTab = [29]uint32{
+	3 << 8, 4 << 8, 5 << 8, 6 << 8, 7 << 8, 8 << 8, 9 << 8, 10 << 8,
+	11<<8 | 1, 13<<8 | 1, 15<<8 | 1, 17<<8 | 1,
+	19<<8 | 2, 23<<8 | 2, 27<<8 | 2, 31<<8 | 2,
+	35<<8 | 3, 43<<8 | 3, 51<<8 | 3, 59<<8 | 3,
+	67<<8 | 4, 83<<8 | 4, 99<<8 | 4, 115<<8 | 4,
+	131<<8 | 5, 163<<8 | 5, 195<<8 | 5, 227<<8 | 5,
+	258 << 8,
+}
+
+var distTab = [32]uint32{
+	1 << 8, 2 << 8, 3 << 8, 4 << 8,
+	5<<8 | 1, 7<<8 | 1, 9<<8 | 2, 13<<8 | 2,
+	17<<8 | 3, 25<<8 | 3, 33<<8 | 4, 49<<8 | 4,
+	65<<8 | 5, 97<<8 | 5, 129<<8 | 6, 193<<8 | 6,
+	257<<8 | 7, 385<<8 | 7, 513<<8 | 8, 769<<8 | 8,
+	1025<<8 | 9, 1537<<8 | 9, 2049<<8 | 10, 3073<<8 | 10,
+	4097<<8 | 11, 6145<<8 | 11, 8193<<8 | 12, 12289<<8 | 12,
+	16385<<8 | 13, 24577<<8 | 13,
 }
 
 // bitReader reads deflate bit streams from an io.ReaderAt starting at an
@@ -503,13 +532,12 @@ func (f *inflater) nextBlock() error {
 	case 0:
 		return f.dataBlock()
 	case 1:
-		f.h1 = fixedHuffmanDecoder
-		return f.huffmanBlock(nil)
+		return f.huffmanBlock(&fixedHuffmanDecoder, nil)
 	case 2:
 		if err := f.readHuffman(); err != nil {
 			return err
 		}
-		return f.huffmanBlock(&f.h2)
+		return f.huffmanBlock(&f.h1, &f.h2)
 	default:
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
@@ -610,10 +638,16 @@ func (f *inflater) readHuffman() error {
 }
 
 // huffmanBlock decodes one fixed or dynamic Huffman block. hd is nil for
-// fixed distance codes.
-func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
-	top := &f.h1
+// fixed distance codes. This loop handles one symbol at a time with full
+// input checks; the fast loops take over while input and output have room.
+func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 	for {
+		if f.bw != nil {
+			done, err := f.fastBytes(top, hd)
+			if err != nil || done {
+				return err
+			}
+		}
 		v, err := f.br.huffSym(top)
 		if err != nil {
 			return err
@@ -783,3 +817,139 @@ func (f *inflater) dataBlock() error {
 	}
 	return f.flush()
 }
+
+// fastBytes decodes symbols into the byte writer while at least eight input
+// bytes remain buffered, so one refill per symbol pair covers the longest
+// length/distance sequence (48 bits). It returns done at end of block, and
+// returns not done (state written back) when input runs short, leaving the
+// rest to the checked loop.
+func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
+	if hd == nil {
+		hd = &fixedDistDecoder
+	}
+	br, bw := f.br, f.bw
+	buf := br.buf[:br.bufLen]
+	off := int(br.nextSrc - br.bufOff)
+	if off < 0 {
+		return false, nil
+	}
+	b, nb := br.b, br.nb
+	out := bw.out
+	// Matches into spans or the window take the byteWriter path; spanEnd is
+	// the end of the last span, behind which sources are plain bytes.
+	spanEnd := 0
+	if n := len(bw.spans.spans); n > 0 {
+		last := bw.spans.spans[n-1]
+		spanEnd = int(last.dst + last.length)
+	}
+	for off+8 <= len(buf) {
+		if cap(out)-len(out) < 2*258 || len(out) > bw.maxOut {
+			bw.out = out
+			if len(out) > bw.maxOut {
+				break
+			}
+			bw.ensureCap(2 * 258)
+			out = bw.out
+		}
+		b |= binary.LittleEndian.Uint64(buf[off:]) << nb
+		take := (63 - nb) >> 3
+		off += int(take)
+		nb += take * 8
+
+		e := hl.chunks[b&(huffmanNumChunks-1)]
+		n := uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hl.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hl.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		if n == 0 {
+			err = errCorrupt
+			break
+		}
+		b >>= n
+		nb -= n
+		v := e >> huffmanValueShift
+		if v < 256 {
+			out = append(out, byte(v))
+			// A second literal needs at most 15 more bits: nb >= 41 here.
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			n = uint(e & huffmanCountMask)
+			if v = e >> huffmanValueShift; n-1 < huffmanChunkBits && v < 256 {
+				b >>= n
+				nb -= n
+				out = append(out, byte(v))
+			}
+			continue
+		}
+		if v == 256 {
+			done = true
+			break
+		}
+		v -= 257
+		if v >= uint32(len(lengthTab)) {
+			err = errCorrupt
+			break
+		}
+		lt := lengthTab[v]
+		eb := uint(lt & 0xff)
+		length := int(lt>>8) + int(b&(1<<eb-1))
+		b >>= eb
+		nb -= eb
+
+		e = hd.chunks[b&(huffmanNumChunks-1)]
+		n = uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		ds := e >> huffmanValueShift
+		if n == 0 || ds >= maxNumDist {
+			err = errCorrupt
+			break
+		}
+		b >>= n
+		nb -= n
+		dt := distTab[ds]
+		eb = uint(dt & 0xff)
+		dist := int(dt>>8) + int(b&(1<<eb-1))
+		b >>= eb
+		nb -= eb
+
+		pos := len(out)
+		src := pos - dist
+		if src < spanEnd || src < 0 {
+			bw.out = out
+			if err = bw.copyMatch(dist, length); err != nil {
+				break
+			}
+			out = bw.out
+			if n := len(bw.spans.spans); n > 0 {
+				last := bw.spans.spans[n-1]
+				spanEnd = int(last.dst + last.length)
+			}
+			continue
+		}
+		out = out[:pos+length]
+		if dist >= length {
+			copy(out[pos:], out[src:src+length])
+		} else {
+			for filled := copy(out[pos:], out[src:pos]); filled < length; {
+				filled += copy(out[pos+filled:], out[pos:pos+filled])
+			}
+		}
+	}
+	br.b = b & (1<<nb - 1)
+	br.nb = nb
+	br.nextSrc = br.bufOff + int64(off)
+	br.bitPos = br.nextSrc*8 - int64(nb)
+	bw.out = out
+	if err == errCorrupt {
+		err = flate.CorruptInputError(br.nextSrc)
+	}
+	if err == nil && !done && len(out) > bw.maxOut {
+		err = ErrTooLarge
+	}
+	return done, err
+}
+
+var errCorrupt = errors.New("corrupt")
