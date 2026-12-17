@@ -11,14 +11,14 @@ import (
 )
 
 const (
-	gzidxMagic       = "GZIDX"
-	gzidxVersion     = 1
-	gzidxHeaderSize  = 5 + 1 + 1 + 8 + 8 + 4 + 4 + 4 // 35
-	gzidxPointSizeV1 = 8 + 8 + 1 + 1                 // 18
-	gzidxPointSizeV0 = 8 + 8 + 1                     // 17
-	gzidxFlagSparseWindows = 1 << 0                  // header byte 6: sparse/compressed windows with length prefixes
-	minWindowSize    = 32768
-	maxIndexPoints   = 1 << 28
+	gzidxMagic             = "GZIDX"
+	gzidxVersion           = 1
+	gzidxHeaderSize        = 5 + 1 + 1 + 8 + 8 + 4 + 4 + 4 // 35
+	gzidxPointSizeV1       = 8 + 8 + 1 + 1                 // 18
+	gzidxPointSizeV0       = 8 + 8 + 1                     // 17
+	gzidxFlagSparseWindows = 1 << 0                        // header byte 6: sparse/compressed windows with length prefixes
+	minWindowSize          = 32768
+	maxIndexPoints         = 1 << 28
 )
 
 // Clone returns a deep copy of the index.
