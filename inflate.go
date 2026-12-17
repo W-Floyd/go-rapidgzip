@@ -609,7 +609,7 @@ func (f *inflater) huffmanBlock(hd *huffmanDecoder) error {
 		case v < 256:
 			if f.bw != nil {
 				f.bw.literal(byte(v))
-				if f.bw.maxOutReached() {
+				if f.bw.litCount&255 == 0 && f.bw.maxOutReached() {
 					return ErrTooLarge
 				}
 			} else {

@@ -105,14 +105,16 @@ type outRange struct {
 // fully internal to the chunk are written directly; matches crossing the
 // chunk start or touching placeholder bytes record a markerSpan.
 type byteWriter struct {
-	out    []byte
-	spans  spanList
-	taint  []outRange
-	maxOut int
+	out      []byte
+	spans    spanList
+	taint    []outRange
+	maxOut   int
+	litCount uint32
 }
 
 func (b *byteWriter) literal(c byte) {
 	b.out = append(b.out, c)
+	b.litCount++
 }
 
 // ensureCap grows out to hold at least extra more bytes. The old buffer is

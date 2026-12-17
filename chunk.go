@@ -196,6 +196,10 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 			break
 		}
 	}
+	if maxOut > 0 && len(bw.out) > maxOut {
+		ch.err = ErrTooLarge
+		return ch
+	}
 	ch.endBit = inf.br.bitPos
 	// Copy marks into the chunk's own storage: sc.marks is reused by the next
 	// task on this worker while this chunk may not be resolved yet.
