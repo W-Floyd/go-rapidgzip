@@ -565,36 +565,48 @@ func formatChunkSize(n int) string {
 // BenchmarkRawDecode decodes a raw DEFLATE stream through NewRawReaderAt, the
 // way go-reassemble does. B/op divided by the 32 MiB payload is the
 // allocation per decoded byte.
+// BenchmarkRawDecode decodes 32 MiB of realistic text whose deflate blocks
+// end where the compressor chose (several hundred boundaries), from an
+// io.ReaderAt and from a stream-only source.
 func BenchmarkRawDecode(b *testing.B) {
-	payload := makePayload(9, 32<<20)
+	payload := fixtureChunk("realistic", 9, 32<<20)
 	var buf bytes.Buffer
 	w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
 	_, _ = w.Write(payload)
 	_ = w.Close()
 	comp := buf.Bytes()
-	for _, bc := range []struct {
-		name string
-		opts []Option
-	}{
-		{"w1", []Option{WithWorkers(1)}},
-		{"wN", nil},
-		{"wN-checkpoints", []Option{WithLiveCheckpoints(func(Checkpoint) {})}},
-		{"wN-checkpoints-nowindows", []Option{WithLiveCheckpoints(func(Checkpoint) {}), WithLiveCheckpointWindows(false)}},
-	} {
-		b.Run(bc.name, func(b *testing.B) {
-			b.SetBytes(int64(len(payload)))
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				r, err := NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), bc.opts...)
-				if err != nil {
-					b.Fatal(err)
+	live := WithLiveCheckpoints(func(Checkpoint) {})
+	for _, src := range []string{"at", "stream"} {
+		for _, bc := range []struct {
+			name string
+			opts []Option
+		}{
+			{"w1", []Option{WithWorkers(1)}},
+			{"wN", nil},
+			{"wN-checkpoints", []Option{live}},
+			{"wN-checkpoints-nowindows", []Option{live, WithLiveCheckpointWindows(false)}},
+		} {
+			b.Run(src+"/"+bc.name, func(b *testing.B) {
+				b.SetBytes(int64(len(payload)))
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					var r *Reader
+					var err error
+					if src == "stream" {
+						r, err = NewRawReader(readerOnly{bytes.NewReader(comp)}, bc.opts...)
+					} else {
+						r, err = NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), bc.opts...)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+					if _, err := io.Copy(io.Discard, r); err != nil {
+						b.Fatal(err)
+					}
+					_ = r.Close()
 				}
-				if _, err := io.Copy(io.Discard, r); err != nil {
-					b.Fatal(err)
-				}
-				_ = r.Close()
-			}
-		})
+			})
+		}
 	}
 }
 

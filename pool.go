@@ -72,18 +72,18 @@ func (f *freeList[T]) get(n int) []T {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var b []T
-	for i := len(f.list) - 1; i >= 0; i-- {
-		if cap(f.list[i]) >= n {
-			b = f.list[i]
-			last := len(f.list) - 1
-			f.list[i] = f.list[last]
-			f.list[last] = nil
-			f.list = f.list[:last]
-			f.elems -= cap(b)
-			budget.retained.Add(-int64(cap(b)) * elemSize[T]())
-			break
+	// Best fit: handing a large buffer to a small request leaves the next
+	// large request to allocate.
+	best := -1
+	for i := range f.list {
+		if c := cap(f.list[i]); c >= n && (best < 0 || c < cap(f.list[best])) {
+			best = i
 		}
+	}
+	var b []T
+	if best >= 0 {
+		b = f.list[best]
+		f.remove(best)
 	}
 	if b == nil {
 		b = make([]T, 0, n)
