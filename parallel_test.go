@@ -270,24 +270,36 @@ func TestParallelVariableRatio(t *testing.T) {
 
 // TestChunkUsableStoredCandidate verifies that a speculative chunk found a
 // few bits before the confirmed stored-block boundary (same LEN/NLEN byte)
-// is accepted instead of forcing a synchronous re-decode.
+// is accepted instead of forcing a synchronous re-decode, but only when the
+// block at the boundary is itself a non-final stored block.
 func TestChunkUsableStoredCandidate(t *testing.T) {
-	ch := &chunk{startBit: 99, endBit: 200, firstStored: true}
-	if !chunkUsable(ch, 100) {
-		t.Fatal("stored candidate in same byte should be usable")
+	zeros := bytes.NewReader(make([]byte, 32))
+	// Byte 12 holds bits 96..103; bit 100 starts the real header.
+	notStored := func(b byte) io.ReaderAt {
+		in := make([]byte, 32)
+		in[12] = b
+		return bytes.NewReader(in)
 	}
-	// Aligned LEN byte: ceil((99+3)/8) == ceil((100+3)/8) == 13.
-	if chunkUsable(ch, 102) {
-		t.Fatal("stored candidate whose LEN byte differs must be rejected")
-	}
-	if chunkUsable(&chunk{startBit: 99, endBit: 200}, 100) {
-		t.Fatal("non-stored candidate with different start must be rejected")
-	}
-	if chunkUsable(&chunk{startBit: 99, endBit: 200, firstStored: true, err: io.ErrUnexpectedEOF}, 100) {
-		t.Fatal("errored chunk must be rejected")
-	}
-	if !chunkUsable(&chunk{startBit: 100, endBit: 200}, 100) {
-		t.Fatal("exact start must be usable")
+	stored := &chunk{startBit: 99, endBit: 200, firstStored: true}
+	for _, tc := range []struct {
+		name   string
+		ch     *chunk
+		curBit int64
+		ra     io.ReaderAt
+		want   bool
+	}{
+		{"stored candidate in same byte", stored, 100, zeros, true},
+		// ceil((99+3)/8) = 13, ceil((102+3)/8) = 14.
+		{"LEN byte differs", stored, 102, zeros, false},
+		{"final block at boundary", stored, 100, notStored(1 << 4), false},
+		{"Huffman block at boundary", stored, 100, notStored(1 << 6), false},
+		{"non-stored candidate", &chunk{startBit: 99, endBit: 200}, 100, zeros, false},
+		{"errored chunk", &chunk{startBit: 99, endBit: 200, firstStored: true, err: io.ErrUnexpectedEOF}, 100, zeros, false},
+		{"exact start", &chunk{startBit: 100, endBit: 200}, 100, zeros, true},
+	} {
+		if got := chunkUsable(tc.ch, tc.curBit, tc.ra); got != tc.want {
+			t.Errorf("%s: usable = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

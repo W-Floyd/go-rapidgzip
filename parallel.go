@@ -462,8 +462,9 @@ func (d *parDecoder) scheduleBGZF() {
 // confirmed boundary curBit. A candidate found by header scanning can land a
 // few bits earlier in the same byte as a stored deflate block: the 3-bit
 // header plus byte alignment jumps to the same LEN/NLEN byte, so the decoded
-// output and end boundary are identical.
-func chunkUsable(ch *chunk, curBit int64) bool {
+// output and end boundary are identical, provided the block at curBit is
+// itself a non-final stored block.
+func chunkUsable(ch *chunk, curBit int64, ra io.ReaderAt) bool {
 	if ch == nil || ch.err != nil {
 		return false
 	}
@@ -473,7 +474,15 @@ func chunkUsable(ch *chunk, curBit int64) bool {
 	if !ch.firstStored || ch.startBit > curBit || curBit-ch.startBit >= 8 {
 		return false
 	}
-	return (ch.startBit+3+7)>>3 == (curBit+3+7)>>3
+	if (ch.startBit+3+7)>>3 != (curBit+3+7)>>3 {
+		return false
+	}
+	var b [2]byte
+	need := 1 + int((curBit&7+3-1)/8)
+	if n, _ := ra.ReadAt(b[:need], curBit>>3); n < need {
+		return false
+	}
+	return (uint16(b[0])|uint16(b[1])<<8)>>(curBit&7)&7 == 0
 }
 
 // acquireChunk returns a chunk for d.curBit, using a completed speculative
@@ -490,8 +499,16 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 		// cleanly. Otherwise (false-positive candidate or speculative error
 		// such as a bogus stored block tripping the bomb guard), fall back to
 		// a synchronous decode.
-		if chunkUsable(t.ch, d.curBit) {
+		if chunkUsable(t.ch, d.curBit, d.ra) {
 			ch = t.ch
+			if ch.startBit != d.curBit {
+				// Found early inside a stored block: the boundary is where
+				// the previous chunk ended, not where the candidate began.
+				if len(ch.marks) > 0 && ch.marks[0].bitPos == ch.startBit {
+					ch.marks[0].bitPos = d.curBit
+				}
+				ch.startBit = d.curBit
+			}
 		} else {
 			discardChunk(t.ch)
 		}
@@ -819,7 +836,7 @@ func (d *parDecoder) nextChunk() ([]byte, error) {
 				usable := false
 				select {
 				case <-t.done:
-					usable = chunkUsable(t.ch, d.curBit)
+					usable = chunkUsable(t.ch, d.curBit, d.ra)
 				default:
 				}
 				if !usable {

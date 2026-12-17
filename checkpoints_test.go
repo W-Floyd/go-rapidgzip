@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"sync"
 	"testing"
 )
@@ -63,25 +64,53 @@ func readCheckingCheckpoints(t *testing.T, name string, r *Reader, got *[]Checkp
 func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 	payload := makePayload(801, 1<<20)
 	half := len(payload) / 2
-	inputs := map[string][]byte{
-		"single":  gzFlushed(t, payload, 64<<10),
-		"members": append(gzFlushed(t, payload[:half], 64<<10), gzFlushed(t, payload[half:], 64<<10)...),
+	// Text lines end in '\n', whose high bits are zero, so a stored-block
+	// header looks valid up to seven bits before each real one.
+	var text bytes.Buffer
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range 20000 {
+		fmt.Fprintf(&text, "line %d of some plain text, repeated with a counter %x\n", i, r.Uint64()>>r.IntN(64))
+	}
+	inputs := map[string]struct {
+		comp, plain []byte
+	}{
+		"single":  {gzFlushed(t, payload, 64<<10), payload},
+		"members": {append(gzFlushed(t, payload[:half], 64<<10), gzFlushed(t, payload[half:], 64<<10)...), payload},
+		"stored":  {gz(t, text.Bytes(), NoCompression), text.Bytes()},
+	}
+	type variant struct {
+		src        string
+		workers    int
+		chunk, rep int
+	}
+	var variants []variant
+	for _, src := range []string{"at", "stream"} {
+		variants = append(variants, variant{src, 1, 0, 0})
+		for _, workers := range []int{2, 4, 8, 16} {
+			for _, chunk := range []int{0, 32 << 10, 64 << 10, 100 << 10, 256 << 10} {
+				for rep := range 3 {
+					variants = append(variants, variant{src, workers, chunk, rep})
+				}
+			}
+		}
 	}
 	ref := map[string][]Checkpoint{}
-	for inName, comp := range inputs {
+	for inName, in := range inputs {
+		comp, payload := in.comp, in.plain
 		ix, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), WithIndexSpacing(1))
 		if err != nil {
 			t.Fatalf("%s: BuildIndex: %v", inName, err)
 		}
-		for _, src := range []string{"at", "stream"} {
-			for _, workers := range []int{1, 4} {
-				name := fmt.Sprintf("%s %s w%d", inName, src, workers)
+		for _, v := range variants {
+			src, workers := v.src, v.workers
+			{
+				name := fmt.Sprintf("%s %s w%d cs%d #%d", inName, src, workers, v.chunk, v.rep)
 				var in io.Reader = bytes.NewReader(comp)
 				if src == "stream" {
 					in = readerOnly{bytes.NewReader(comp)}
 				}
 				var got []Checkpoint
-				r, err := NewReaderWithOptions(in, WithWorkers(workers), WithIndexSpacing(1), WithKeepIndex(true), WithLiveCheckpoints(func(c Checkpoint) {
+				r, err := NewReaderWithOptions(in, WithWorkers(workers), WithChunkSize(v.chunk), WithIndexSpacing(1), WithKeepIndex(true), WithLiveCheckpoints(func(c Checkpoint) {
 					got = append(got, c)
 				}))
 				if err != nil {
@@ -99,7 +128,7 @@ func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 				for i, pt := range kept.Points {
 					want := ix.Points[i]
 					if pt.CmpOffset != want.CmpOffset || pt.Bits != want.Bits || pt.UncmpOffset != want.UncmpOffset {
-						t.Fatalf("%s: kept point %d: got %+v, want %+v", name, i, pt, want)
+						t.Fatalf("%s: kept point %d: got (%d,%d,%d), want (%d,%d,%d)", name, i, pt.CmpOffset, pt.Bits, pt.UncmpOffset, want.CmpOffset, want.Bits, want.UncmpOffset)
 					}
 				}
 				// Every path reports the same checkpoints. For one member they
@@ -109,7 +138,7 @@ func TestLiveCheckpointsMatchIndexPoints(t *testing.T) {
 					t.Fatalf("%s: no live checkpoints", name)
 				}
 				want := ref[inName]
-				if want == nil && inName == "single" {
+				if want == nil && inName != "members" {
 					for _, pt := range ix.Points {
 						want = append(want, Checkpoint{CompressedBit: pt.CmpOffset*8 - int64(pt.Bits), Uncompressed: pt.UncmpOffset})
 					}
