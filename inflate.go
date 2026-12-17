@@ -36,9 +36,9 @@ type huffmanDecoder struct {
 }
 
 func (h *huffmanDecoder) init(lengths []int) bool {
-	if h.min != 0 {
-		*h = huffmanDecoder{}
-	}
+	h.min = 0
+	h.linkMask = 0
+	clear(h.chunks[:])
 	var count [maxCodeLen]int
 	var min, max int
 	for _, n := range lengths {
@@ -71,13 +71,23 @@ func (h *huffmanDecoder) init(lengths []int) bool {
 		numLinks := 1 << (uint(max) - huffmanChunkBits)
 		h.linkMask = uint32(numLinks - 1)
 		link := nextcode[huffmanChunkBits+1] >> 1
-		h.links = make([][]uint32, huffmanNumChunks-link)
+		numOuter := huffmanNumChunks - link
+		if cap(h.links) < numOuter {
+			h.links = make([][]uint32, numOuter)
+		} else {
+			h.links = h.links[:numOuter]
+		}
 		for j := uint(link); j < huffmanNumChunks; j++ {
 			reverse := int(bits.Reverse16(uint16(j)))
 			reverse >>= uint(16 - huffmanChunkBits)
 			off := j - uint(link)
 			h.chunks[reverse] = uint32(off<<huffmanValueShift | (huffmanChunkBits + 1))
-			h.links[off] = make([]uint32, numLinks)
+			if cap(h.links[off]) < numLinks {
+				h.links[off] = make([]uint32, numLinks)
+			} else {
+				h.links[off] = h.links[off][:numLinks]
+				clear(h.links[off])
+			}
 		}
 	}
 	for i, n := range lengths {

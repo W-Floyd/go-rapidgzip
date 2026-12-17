@@ -171,3 +171,28 @@ func inflatePrefix(def []byte, stopBit int64) ([]byte, int64, error) {
 	}
 	return out.Bytes(), inf.br.bitPos, nil
 }
+
+func TestHuffmanInitReusesLinks(t *testing.T) {
+	h := &huffmanDecoder{}
+	// Kraft sum 1 with max length 12 (> huffmanChunkBits=11).
+	lengths := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12}
+	if !h.init(lengths) {
+		t.Fatal("first init failed")
+	}
+	if len(h.links) == 0 {
+		t.Fatal("expected link tables")
+	}
+	firstOuter := &h.links[0]
+	firstInner := &h.links[0][0]
+	if !h.init(lengths) {
+		t.Fatal("second init failed")
+	}
+	if len(h.links) == 0 || &h.links[0] != firstOuter || &h.links[0][0] != firstInner {
+		t.Fatal("link tables were reallocated")
+	}
+	// Shorter max code length (no links needed) must still decode correctly.
+	short := huffmanDecoder{}
+	if !short.init([]int{1, 1}) {
+		t.Fatal("short init failed")
+	}
+}
