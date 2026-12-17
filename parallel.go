@@ -155,18 +155,20 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 	var bgzfBlocks []bgzfBlock
 	bgzfMode := false
 	if !opts.raw {
+		// Without a known size (stream input) there is no block table; BGZF
+		// then decodes as ordinary concatenated members.
 		if _, _, _, ok := isBGZFHeader(ra, end, base); ok {
-			blocks, _, berr := buildBGZFTable(boundedReaderAt{ra: ra, end: end}, end-base)
+			blocks, built, berr := buildBGZFTable(boundedReaderAt{ra: ra, end: end}, end-base)
 			if berr != nil {
 				return nil, Header{}, berr
 			}
-			if base != 0 {
+			if base != 0 && built {
 				// BGZF detection is only supported from offset 0; block table
 				// offsets are relative to the start of the file.
 				return nil, Header{}, fmt.Errorf("%w: BGZF with non-zero base", ErrHeader)
 			}
 			bgzfBlocks = blocks
-			bgzfMode = true
+			bgzfMode = built
 		}
 	}
 	target := opts.ChunkSize

@@ -219,20 +219,35 @@ func TestDifferentialMemberBoundaries(t *testing.T) {
 		{"members", concat, members[0]},
 		{"bgzf", buildBGZF(t, wantAll, bgzfBlock), wantAll[:bgzfBlock]},
 	} {
-		for _, ws := range []int{1, 2, 4, 8} {
-			got, err := readWithWorkers(t, tc.comp, ws, WithChunkSize(64<<10))
-			if err != nil {
-				t.Fatalf("%s w%d: %v", tc.name, ws, err)
+		for _, stream := range []bool{false, true} {
+			read := func(opts ...Option) ([]byte, error) {
+				var in io.Reader = bytes.NewReader(tc.comp)
+				if stream {
+					in = readerOnly{in}
+				}
+				z, err := NewReaderWithOptions(in, opts...)
+				if err != nil {
+					return nil, err
+				}
+				defer z.Close()
+				return io.ReadAll(z)
 			}
-			if !bytes.Equal(got, wantAll) {
-				t.Fatalf("%s w%d: all members mismatch got %d want %d", tc.name, ws, len(got), len(wantAll))
-			}
-			only, err := readWithWorkers(t, tc.comp, ws, WithMultistream(false), WithChunkSize(64<<10))
-			if err != nil {
-				t.Fatalf("%s w%d ms=false: %v", tc.name, ws, err)
-			}
-			if !bytes.Equal(only, tc.first) {
-				t.Fatalf("%s w%d ms=false: first member mismatch got %d want %d", tc.name, ws, len(only), len(tc.first))
+			for _, ws := range []int{1, 2, 4, 8} {
+				name := fmt.Sprintf("%s stream=%v w%d", tc.name, stream, ws)
+				got, err := read(WithWorkers(ws), WithChunkSize(64<<10))
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if !bytes.Equal(got, wantAll) {
+					t.Fatalf("%s: all members mismatch got %d want %d", name, len(got), len(wantAll))
+				}
+				only, err := read(WithWorkers(ws), WithMultistream(false), WithChunkSize(64<<10))
+				if err != nil {
+					t.Fatalf("%s ms=false: %v", name, err)
+				}
+				if !bytes.Equal(only, tc.first) {
+					t.Fatalf("%s ms=false: first member mismatch got %d want %d", name, len(only), len(tc.first))
+				}
 			}
 		}
 	}
