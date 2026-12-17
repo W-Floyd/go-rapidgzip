@@ -177,10 +177,7 @@ type seqDecoder struct {
 	pb       *pushbackReader
 	adapter  *seqReaderAt
 	inf      *inflater
-	chunks   [][]byte
-	head     int
-	off      int
-	free     [][]byte
+	pending  []byte // decoded bytes not yet returned; a view into the ring
 	finished bool
 	err      error
 
@@ -205,36 +202,26 @@ func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 		d.pb = pb
 	}
 	d.adapter = newSeqReaderAt(r)
-	d.chunks = d.chunks[:0]
-	d.head = 0
-	d.off = 0
+	d.pending = nil
 	d.finished = false
 	d.err = nil
 	d.produced = 0
+	// The previous member's output has all been returned, so its ring and
+	// input buffer can be reused.
+	var hist, buf []byte
+	if d.inf != nil {
+		hist, buf = d.inf.dict.hist, d.inf.br.buf
+	}
 	d.inf = &inflater{
-		br: newBitReader(d.adapter, -1, 0),
+		br:    newBitReaderBuf(d.adapter, -1, 0, buf),
+		pause: true,
 		sink: func(b []byte) error {
-			if len(b) == 0 {
-				return nil
-			}
-			var c []byte
-			if n := len(d.free); n > 0 {
-				c = d.free[n-1]
-				d.free = d.free[:n-1]
-				if cap(c) < len(b) {
-					c = make([]byte, len(b))
-				} else {
-					c = c[:len(b)]
-				}
-			} else {
-				c = make([]byte, len(b))
-			}
-			copy(c, b)
-			d.chunks = append(d.chunks, c)
+			d.pending = b
 			d.produced += int64(len(b))
 			return nil
 		},
 	}
+	d.inf.dict.hist = hist
 	d.inf.dict.init(d.ws, nil)
 	if err := d.inf.br.init(0); err != nil {
 		d.err = err
@@ -275,62 +262,51 @@ func (d *seqDecoder) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if d.err != nil {
-		return 0, d.err
+	if err := d.fill(); err != nil {
+		return 0, err
 	}
-	d.advance()
-	for d.head == len(d.chunks) {
-		if d.finished {
-			return 0, io.EOF
-		}
-		// Only now, with all earlier output returned, so a checkpoint never
-		// runs ahead of the caller.
-		if d.block != nil {
-			d.block(d.inf.br.bitPos, d.produced)
-		}
-		err := d.inf.nextBlock()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				d.finish()
-				if d.head == len(d.chunks) {
-					return 0, io.EOF
-				}
-				break
-			}
-			d.err = err
-			return 0, err
-		}
-		if d.inf.final {
-			d.finish()
-			if d.head == len(d.chunks) {
-				return 0, io.EOF
-			}
-			break
-		}
-		d.advance()
-	}
-	c := d.chunks[d.head]
-	n := copy(p, c[d.off:])
-	d.off += n
-	d.advance()
+	n := copy(p, d.pending)
+	d.pending = d.pending[n:]
 	return n, nil
 }
 
-// advance recycles fully consumed chunks at the head of the queue.
-func (d *seqDecoder) advance() {
-	for d.head < len(d.chunks) && d.off == len(d.chunks[d.head]) {
-		d.free = append(d.free, d.chunks[d.head])
-		d.chunks[d.head] = nil
-		d.head++
-		d.off = 0
+// ReadBuffer returns the next decoded bytes without copying; the slice is
+// valid until the next call on the decoder.
+func (d *seqDecoder) ReadBuffer() ([]byte, error) {
+	if err := d.fill(); err != nil {
+		return nil, err
 	}
-	if d.head == len(d.chunks) {
-		d.chunks = d.chunks[:0]
-		d.head = 0
-	} else if d.head > 32 && d.head*2 >= len(d.chunks) {
-		d.chunks = append(d.chunks[:0], d.chunks[d.head:]...)
-		d.head = 0
+	b := d.pending
+	d.pending = nil
+	return b, nil
+}
+
+// fill decodes until pending holds bytes, returning io.EOF at the end of
+// the stream.
+func (d *seqDecoder) fill() error {
+	if d.err != nil {
+		return d.err
 	}
+	for len(d.pending) == 0 {
+		if d.finished {
+			return io.EOF
+		}
+		// Only at a block boundary with all earlier output returned, so a
+		// checkpoint never runs ahead of the caller.
+		if d.block != nil && !d.inf.midBlock() {
+			d.block(d.inf.br.bitPos, d.produced)
+		}
+		if err := d.inf.nextBlock(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				d.err = err
+				return err
+			}
+			d.finish()
+		} else if d.inf.final && !d.inf.midBlock() {
+			d.finish()
+		}
+	}
+	return nil
 }
 
 func (d *seqDecoder) window() []byte { return d.inf.dict.window(d.ws) }

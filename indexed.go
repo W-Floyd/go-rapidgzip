@@ -249,12 +249,15 @@ func newIndexedDecoder(ra io.ReaderAt, size int64, bitPos int64, dict []byte, op
 	if err != nil {
 		return nil, err
 	}
+	inf.pause = true
 	d.inf = inf
 	return d, nil
 }
 
+// sink keeps a view into the ring: the inflater pauses after each flush and
+// pump decodes more only once pending is empty.
 func (d *indexedDecoder) sink(b []byte) error {
-	d.pending = append(d.pending, b...)
+	d.pending = b
 	d.decodedPos += int64(len(b))
 	if d.verifyCRC {
 		d.memberCrc = crc32.Update(d.memberCrc, crc32.IEEETable, b)
@@ -268,7 +271,9 @@ func (d *indexedDecoder) window() []byte { return d.inf.dict.window(d.opts.Windo
 // pump advances decoding until pending has some bytes, EOF, or error.
 func (d *indexedDecoder) pump() error {
 	for len(d.pending) == 0 && !d.finished && d.err == nil {
-		d.cp.block(d.inf.br.bitPos, d.decodedPos, d.window)
+		if !d.inf.midBlock() {
+			d.cp.block(d.inf.br.bitPos, d.decodedPos, d.window)
+		}
 		err := d.inf.nextBlock()
 		if errors.Is(err, io.EOF) {
 			d.finished = true
@@ -278,7 +283,7 @@ func (d *indexedDecoder) pump() error {
 			d.err = err
 			return err
 		}
-		if d.inf.final {
+		if d.inf.final && !d.inf.midBlock() {
 			if err := d.finishMember(); err != nil {
 				d.err = err
 				return err
@@ -316,6 +321,7 @@ func (d *indexedDecoder) finishMember() error {
 	if err != nil {
 		return err
 	}
+	inf.pause = true
 	d.inf = inf
 	return nil
 }

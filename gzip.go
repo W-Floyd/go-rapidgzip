@@ -293,8 +293,7 @@ type seqReader struct {
 	err         error
 	multistream bool
 	raw         bool
-	endBit      int64  // set at io.EOF: just past the stream's data
-	chunk       []byte // ReadBuffer staging
+	endBit      int64 // set at io.EOF: just past the stream's data
 
 	cp         *checkpointer
 	windowSize int
@@ -310,7 +309,6 @@ func (s *seqReader) reset(r io.Reader, opts options, cp *checkpointer) (Header, 
 	*s = seqReader{
 		r:           newPushbackReader(r),
 		dec:         s.dec,
-		chunk:       s.chunk,
 		multistream: opts.Multistream,
 		raw:         opts.raw,
 		endBit:      -1,
@@ -437,49 +435,64 @@ func (s *seqReader) readHeader() (hdr Header, err error) {
 	return hdr, s.resetInflater()
 }
 
-func (s *seqReader) Read(p []byte) (n int, err error) {
+func (s *seqReader) Read(p []byte) (int, error) {
+	b, err := s.read(p)
+	return len(b), err
+}
+
+func (s *seqReader) ReadBuffer() ([]byte, error) { return s.read(nil) }
+
+// read returns decoded bytes copied into p or, for a nil p, the decoder's
+// own buffer, valid until the next call.
+func (s *seqReader) read(p []byte) (b []byte, err error) {
 	if s.err != nil {
-		return 0, s.err
+		return nil, s.err
 	}
 	defer func() {
-		s.total += int64(n)
+		s.total += int64(len(b))
 		if s.err == io.EOF {
 			s.cp.finish(s.total)
 		}
 	}()
+	next := func() ([]byte, error) {
+		if p == nil {
+			return s.dec.ReadBuffer()
+		}
+		n, err := s.dec.Read(p)
+		return p[:n], err
+	}
 	if s.raw {
-		n, s.err = s.dec.Read(p)
+		b, s.err = next()
 		if s.err == io.EOF {
 			s.endBit = s.dec.endBit()
 		}
-		return n, s.err
+		return b, s.err
 	}
 
-	for n == 0 {
-		n, s.err = s.dec.Read(p)
-		s.digest = crc32.Update(s.digest, crc32.IEEETable, p[:n])
-		s.size += uint32(n)
+	for len(b) == 0 {
+		b, s.err = next()
+		s.digest = crc32.Update(s.digest, crc32.IEEETable, b)
+		s.size += uint32(len(b))
 		if s.err != io.EOF {
-			return n, s.err
+			return b, s.err
 		}
-
 		// Finished file; check checksum and size.
 		if _, err := io.ReadFull(s.r, s.buf[:8]); err != nil {
 			s.err = noEOF(err)
-			return n, s.err
+			return b, s.err
 		}
 		digest := le.Uint32(s.buf[:4])
 		size := le.Uint32(s.buf[4:8])
 		if digest != s.digest || size != s.size {
 			s.err = ErrChecksum
-			return n, s.err
+			return b, s.err
 		}
 		s.digest, s.size = 0, 0
 
 		end := s.r.off * 8
 		if !s.multistream {
 			s.endBit, s.err = end, io.EOF
-			return n, io.EOF
+			return b, io.EOF
 		}
 		s.err = nil
 
@@ -487,22 +500,11 @@ func (s *seqReader) Read(p []byte) (n int, err error) {
 			if s.err == io.EOF {
 				s.endBit = end
 			}
-			return n, s.err
+			return b, s.err
 		}
 	}
 
-	return n, nil
-}
-
-func (s *seqReader) ReadBuffer() ([]byte, error) {
-	if s.chunk == nil {
-		s.chunk = make([]byte, 64<<10)
-	}
-	n, err := s.Read(s.chunk)
-	if n > 0 {
-		return s.chunk[:n], nil
-	}
-	return nil, err
+	return b, nil
 }
 
 func (s *seqReader) Close() error {

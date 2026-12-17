@@ -391,7 +391,10 @@ func (br *bitReader) huffSym(h *huffmanDecoder) (int, error) {
 	}
 }
 
-// dictDecoder is the LZ77 circular sliding dictionary (size 32768).
+// dictDecoder is the LZ77 circular sliding dictionary. The ring holds twice
+// the window, so the up to 7 bytes a word-copied match writes past its end
+// land beyond any match distance; 8 bytes of capacity past the ring take
+// the overshoot at the ring's end.
 type dictDecoder struct {
 	hist  []byte
 	wrPos int
@@ -400,10 +403,11 @@ type dictDecoder struct {
 }
 
 func (dd *dictDecoder) init(size int, dict []byte) {
-	if cap(dd.hist) < size {
-		dd.hist = make([]byte, size)
+	n := 2 * size
+	if cap(dd.hist) < n+8 {
+		dd.hist = make([]byte, n, n+8)
 	}
-	dd.hist = dd.hist[:size]
+	dd.hist = dd.hist[:n]
 	dd.wrPos, dd.rdPos, dd.full = 0, 0, false
 	if len(dict) > len(dd.hist) {
 		dict = dict[len(dict)-len(dd.hist):]
@@ -475,25 +479,21 @@ func (dd *dictDecoder) readFlush() []byte {
 // window returns the last min(decoded, windowSize) bytes in chronological
 // order. It must be called when there is no pending unread output.
 func (dd *dictDecoder) window(windowSize int) []byte {
-	if !dd.full && dd.wrPos == 0 {
+	n := min(dd.histSize(), windowSize)
+	if n == 0 {
 		return nil
 	}
-	if dd.wrPos == 0 {
-		// After a flush at the wrap point the ring is linear: oldest..newest
-		// occupy hist[rdPos?]. When full and wrPos==rdPos==0, oldest is 0.
-		w := make([]byte, windowSize)
-		copy(w, dd.hist[len(dd.hist)-windowSize:])
+	w := make([]byte, n)
+	end := dd.wrPos
+	if end == 0 {
+		end = len(dd.hist)
+	}
+	if end >= n {
+		copy(w, dd.hist[end-n:end])
 		return w
 	}
-	if !dd.full {
-		n := min(dd.wrPos, windowSize)
-		w := make([]byte, n)
-		copy(w, dd.hist[dd.wrPos-n:dd.wrPos])
-		return w
-	}
-	w := make([]byte, windowSize)
-	n := copy(w, dd.hist[dd.wrPos:])
-	copy(w[n:], dd.hist[:dd.wrPos])
+	k := copy(w, dd.hist[len(dd.hist)-(n-end):])
+	copy(w[k:], dd.hist[:end])
 	return w
 }
 
@@ -507,6 +507,16 @@ type inflater struct {
 	final    bool
 	sink     func([]byte) error // receives emitted bytes (may be nil)
 	emitted  int64              // bytes handed to sink
+
+	// pause, in dictionary mode, makes nextBlock return after a flush that
+	// leaves its block unfinished, so each call flushes at most once and the
+	// flushed bytes stay valid in the ring until the next call, which resumes.
+	pause      bool
+	resume     uint8 // resumeNone, resumeHuffman or resumeStored
+	top, hd    *huffmanDecoder
+	copyDist   int // match a pause left unfinished
+	copyLen    int
+	storedLeft int
 
 	// Byte output mode (parallel speculative chunks). When bw != nil the
 	// dictionary is bypassed and output is written into bw.out with window
@@ -535,7 +545,37 @@ func (f *inflater) flush() error {
 	return f.sink(buf)
 }
 
+const (
+	resumeNone uint8 = iota
+	resumeHuffman
+	resumeStored
+)
+
+var errPaused = errors.New("paused")
+
+// flushMid flushes a full ring inside a block. When pausing it returns
+// errPaused, which unwinds to nextBlock.
+func (f *inflater) flushMid() error {
+	if err := f.flush(); err != nil {
+		return err
+	}
+	if f.pause {
+		return errPaused
+	}
+	return nil
+}
+
+// midBlock reports whether nextBlock paused inside a block.
+func (f *inflater) midBlock() bool { return f.resume != resumeNone }
+
 func (f *inflater) nextBlock() error {
+	if r := f.resume; r != resumeNone {
+		f.resume = resumeNone
+		if r == resumeStored {
+			return f.storedRest(f.storedLeft)
+		}
+		return f.huffmanBlock(f.top, f.hd)
+	}
 	if f.final {
 		return io.EOF
 	}
@@ -664,6 +704,22 @@ func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 	if hd == nil {
 		hd = &fixedDistDecoder
 	}
+	err := f.huffmanLoop(top, hd)
+	if err == errPaused {
+		f.resume, f.top, f.hd = resumeHuffman, top, hd
+		return nil
+	}
+	return err
+}
+
+func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
+	if f.copyLen > 0 {
+		dist, length := f.copyDist, f.copyLen
+		f.copyLen = 0
+		if err := f.copyDict(dist, length); err != nil {
+			return err
+		}
+	}
 	for {
 		var done bool
 		var err error
@@ -692,7 +748,7 @@ func (f *inflater) huffmanBlock(top, hd *huffmanDecoder) error {
 			} else {
 				f.dict.writeByte(byte(v))
 				if f.dict.availWrite() == 0 {
-					if err := f.flush(); err != nil {
+					if err := f.flushMid(); err != nil {
 						return err
 					}
 				}
@@ -746,14 +802,16 @@ func (f *inflater) copyDict(dist, length int) error {
 		}
 		if cnt == 0 {
 			// Output buffer full.
-			if err := f.flush(); err != nil {
+			if err := f.flushMid(); err != nil {
+				f.copyDist, f.copyLen = dist, length
 				return err
 			}
 			continue
 		}
 		length -= cnt
 		if f.dict.availWrite() == 0 {
-			if err := f.flush(); err != nil {
+			if err := f.flushMid(); err != nil {
+				f.copyDist, f.copyLen = dist, length
 				return err
 			}
 		}
@@ -788,11 +846,16 @@ func (f *inflater) dataBlock() error {
 		}
 		return nil
 	}
-	for remaining := n; remaining > 0; {
+	return f.storedRest(n)
+}
+
+// storedRest copies the remaining bytes of a stored block into the ring.
+func (f *inflater) storedRest(remaining int) error {
+	for remaining > 0 {
 		space := f.dict.availWrite()
 		if space == 0 {
-			if err := f.flush(); err != nil {
-				return err
+			if err := f.flushMid(); err != nil {
+				return f.pauseStored(err, remaining)
 			}
 			continue
 		}
@@ -803,12 +866,22 @@ func (f *inflater) dataBlock() error {
 		f.dict.wrPos += take
 		remaining -= take
 		if f.dict.availWrite() == 0 {
-			if err := f.flush(); err != nil {
-				return err
+			if err := f.flushMid(); err != nil {
+				return f.pauseStored(err, remaining)
 			}
 		}
 	}
 	return f.flush()
+}
+
+func (f *inflater) pauseStored(err error, remaining int) error {
+	if err != errPaused {
+		return err
+	}
+	if remaining > 0 {
+		f.resume, f.storedLeft = resumeStored, remaining
+	}
+	return nil
 }
 
 // fastBytes decodes symbols into the byte writer while at least eight input
@@ -1016,10 +1089,11 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 				dd.wrPos = wrPos
 				br.b, br.nb = b, nb
 				br.nextSrc = br.bufOff + int64(off)
-				if err = f.flush(); err != nil {
+				err = f.flushMid()
+				wrPos = dd.wrPos
+				if err != nil {
 					break
 				}
-				wrPos = dd.wrPos
 			}
 			continue
 		}
@@ -1055,9 +1129,19 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		nb -= eb
 
 		if src, end := wrPos-dist, wrPos+length; src >= 0 && end < len(hist) {
-			if dist >= length {
-				copy(hist[wrPos:end], hist[src:src+length])
-			} else {
+			// lzCopy inlined by hand, as in fastBytes.
+			o := hist[:end+8]
+			switch {
+			case dist >= 8:
+				for i := 0; i < length; i += 8 {
+					binary.LittleEndian.PutUint64(o[wrPos+i:], binary.LittleEndian.Uint64(o[src+i:]))
+				}
+			case dist == 1:
+				w := uint64(o[src]) * 0x0101010101010101
+				for i := 0; i < length; i += 8 {
+					binary.LittleEndian.PutUint64(o[wrPos+i:], w)
+				}
+			default:
 				for filled := copy(hist[wrPos:end], hist[src:wrPos]); filled < length; {
 					filled += copy(hist[wrPos+filled:end], hist[wrPos:wrPos+filled])
 				}
@@ -1068,10 +1152,11 @@ func (f *inflater) fastDict(hl, hd *huffmanDecoder) (done bool, err error) {
 		dd.wrPos = wrPos
 		br.b, br.nb = b, nb
 		br.nextSrc = br.bufOff + int64(off)
-		if err = f.copyDict(dist, length); err != nil {
+		err = f.copyDict(dist, length)
+		wrPos = dd.wrPos
+		if err != nil {
 			break
 		}
-		wrPos = dd.wrPos
 	}
 	br.b = b & (1<<nb - 1)
 	br.nb = nb
