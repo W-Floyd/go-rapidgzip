@@ -199,16 +199,22 @@ func (br *bitReader) moreBits() error {
 	return br.fill()
 }
 
-// fill adds source bytes to the bit accumulator. When at least four buffered
-// bytes are available it loads them as one little-endian word; otherwise it
+// fill adds source bytes to the bit accumulator. When at least eight buffered
+// bytes are available it loads one little-endian word and takes every whole
+// byte that fits without overflowing the 64-bit accumulator; otherwise it
 // falls back to a single byte from nextByte (which refills the buffer).
 func (br *bitReader) fill() error {
 	if br.nb < 32 {
 		off := br.nextSrc - br.bufOff
-		if off >= 0 && off+4 <= int64(br.bufLen) {
-			br.b |= uint64(binary.LittleEndian.Uint32(br.buf[off:])) << br.nb
-			br.nextSrc += 4
-			br.nb += 32
+		if off >= 0 && off+8 <= int64(br.bufLen) {
+			val := binary.LittleEndian.Uint64(br.buf[off:])
+			take := (64 - br.nb) >> 3
+			if take < 8 {
+				val &= 1<<(take*8) - 1
+			}
+			br.b |= val << br.nb
+			br.nb += take * 8
+			br.nextSrc += int64(take)
 			return nil
 		}
 	}
