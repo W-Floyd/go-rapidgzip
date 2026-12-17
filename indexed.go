@@ -132,6 +132,35 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 	return hdr, pos, nil
 }
 
+// endMember checks the trailer of the gzip member whose final deflate block
+// ends at endBit, then finds the next member when multistream is set. It
+// returns the next member's deflate start bit, or -1 at end of stream.
+// verify compares the trailer against crc and isize.
+func endMember(ra io.ReaderAt, size, endBit int64, verify bool, crc, isize uint32, multistream bool) (int64, error) {
+	footerOff := (endBit + 7) / 8
+	if size >= 0 && footerOff+8 > size {
+		return 0, io.ErrUnexpectedEOF
+	}
+	var foot [8]byte
+	if _, err := ra.ReadAt(foot[:], footerOff); err != nil {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if verify && (le.Uint32(foot[0:4]) != crc || le.Uint32(foot[4:8]) != isize) {
+		return 0, ErrChecksum
+	}
+	if !multistream {
+		return -1, nil
+	}
+	_, deflateOff, err := parseMemberHeader(ra, size, footerOff+8)
+	if errors.Is(err, io.EOF) {
+		return -1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return deflateOff * 8, nil
+}
+
 // bitOff converts an absolute bit offset into the GZIDX byte/bits pair:
 // bit = cmp*8 - bits, with bits in 0..7.
 func bitOff(bitPos int64) (cmp int64, bits uint8) {
@@ -245,37 +274,19 @@ func (d *indexedDecoder) finishMember() error {
 	if d.opts.raw {
 		return d.finish()
 	}
-	footerOff := (d.inf.br.bitPos + 7) / 8
-	if d.size >= 0 && footerOff+8 > d.size {
-		return io.ErrUnexpectedEOF
-	}
-	var foot [8]byte
-	if _, err := d.ra.ReadAt(foot[:], footerOff); err != nil {
-		return io.ErrUnexpectedEOF
-	}
-	if d.verifyCRC {
-		crc := le.Uint32(foot[0:4])
-		isz := le.Uint32(foot[4:8])
-		if crc != d.memberCrc || isz != d.memberSize {
-			return ErrChecksum
-		}
+	next, err := endMember(d.ra, d.size, d.inf.br.bitPos, d.verifyCRC, d.memberCrc, d.memberSize, d.multistream)
+	if err != nil {
+		return err
 	}
 	// Later members start at their header, so their CRC is checkable even
 	// when this decoder began mid-member.
 	d.verifyCRC = d.opts.VerifyCRC
 	d.memberCrc, d.memberSize = 0, 0
-	if !d.multistream {
+	if next < 0 {
 		return d.finish()
 	}
-	_, deflateOff, err := parseMemberHeader(d.ra, d.size, footerOff+8)
-	if errors.Is(err, io.EOF) {
-		return d.finish()
-	}
-	if err != nil {
-		return err
-	}
-	d.cp.member(deflateOff*8, d.decodedPos)
-	inf, err := newInflater(d.ra, d.size, deflateOff*8, nil, d.opts.WindowSize, d.sink)
+	d.cp.member(next, d.decodedPos)
+	inf, err := newInflater(d.ra, d.size, next, nil, d.opts.WindowSize, d.sink)
 	if err != nil {
 		return err
 	}

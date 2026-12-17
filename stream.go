@@ -234,11 +234,7 @@ type streamDecoder struct {
 // stream. The stream size is unknown (-1); tasks block in ReadAt until the
 // producer has read the needed compressed bytes.
 func newStreamDecoder(r io.Reader, opts options, ix *Index) (*streamDecoder, Header, error) {
-	defOpts := defaultOptions()
-	if opts.Workers <= 0 {
-		opts.Workers = defOpts.Workers
-	}
-	if opts.ChunkSize <= 0 {
+	if opts.ChunkSize == 0 {
 		// Stream mode keeps a fixed 1 MiB target; auto-tuning is only for
 		// the seekable parallel path.
 		opts.ChunkSize = 1 << 20
@@ -247,12 +243,7 @@ func newStreamDecoder(r io.Reader, opts options, ix *Index) (*streamDecoder, Hea
 	if blockSize < 32<<10 {
 		blockSize = 32 << 10
 	}
-	workers := opts.Workers
-	readAhead := opts.ReadAhead
-	if readAhead <= 0 {
-		readAhead = max(2*workers, 2)
-	}
-	maxBlocks := 2 * (workers + readAhead + 4)
+	maxBlocks := 2 * (opts.Workers + opts.ReadAhead + 4)
 	buf := newReadAheadBuffer(r, blockSize, maxBlocks)
 	dec, hdr, err := newParDecoder(buf, 0, -1, opts, ix)
 	if err != nil {

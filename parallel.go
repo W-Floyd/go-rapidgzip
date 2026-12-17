@@ -2,7 +2,6 @@ package gzip
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -37,7 +36,6 @@ type parDecoder struct {
 	size int64 // absolute end offset (exclusive)
 	opts options
 
-	workers   int
 	initStep  int64   // initial compressed grid spacing in bytes
 	compStep  int64   // current compressed grid spacing in bytes
 	gridPos   []int64 // absolute bit position of each grid line
@@ -45,9 +43,6 @@ type parDecoder struct {
 	maxOut    int
 	verifyCRC bool
 	ms        bool
-	ws        int
-	histMax   int
-	readAhead int
 
 	markMode markMode
 	cp       *checkpointer
@@ -77,7 +72,6 @@ type parDecoder struct {
 	bgzf      bool
 	blocks    []bgzfBlock
 	autoChunk bool
-	raw       bool
 }
 
 const (
@@ -134,26 +128,8 @@ func markModeFor(opts options, ix *Index) markMode {
 }
 
 func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*parDecoder, Header, error) {
-	defOpts := defaultOptions()
-	if opts.Workers <= 0 {
-		opts.Workers = defOpts.Workers
-	}
+	// opts comes from newOptions: validated, zero values resolved.
 	autoChunk := opts.ChunkSize == 0
-	if !autoChunk && opts.ChunkSize < 0 {
-		opts.ChunkSize = 1 << 20
-	}
-	if opts.MaxChunkRatio <= 0 {
-		opts.MaxChunkRatio = defOpts.MaxChunkRatio
-	}
-	if opts.WindowSize <= 0 {
-		opts.WindowSize = defOpts.WindowSize
-	}
-	if opts.IndexSpacing <= 0 {
-		opts.IndexSpacing = defOpts.IndexSpacing
-	}
-	if opts.ReadAhead <= 0 {
-		opts.ReadAhead = max(2*opts.Workers, 2)
-	}
 	var hdr Header
 	var deflateOff int64
 	if opts.raw {
@@ -164,11 +140,6 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		if err != nil {
 			return nil, Header{}, err
 		}
-	}
-	ws := opts.WindowSize
-	histMax := ws
-	if histMax < maxMatchOffset {
-		histMax = maxMatchOffset
 	}
 	workers := opts.Workers
 	var bgzfBlocks []bgzfBlock
@@ -216,16 +187,12 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		ra:           ra,
 		size:         end,
 		opts:         opts,
-		workers:      workers,
 		initStep:     step,
 		compStep:     step,
 		gridPos:      []int64{deflateOff * 8},
 		maxOut:       parMaxOutAuto(opts, autoChunk),
 		verifyCRC:    opts.VerifyCRC && !opts.raw,
 		ms:           opts.Multistream && !opts.raw,
-		ws:           ws,
-		histMax:      histMax,
-		readAhead:    opts.ReadAhead,
 		markMode:     markModeFor(opts, ix),
 		cp:           newCheckpointer(ix, opts.IndexSpacing, opts.LiveCheckpoints),
 		ctx:          ctx,
@@ -239,7 +206,6 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		bgzf:         bgzfMode,
 		blocks:       bgzfBlocks,
 		autoChunk:    autoChunk,
-		raw:          opts.raw,
 	}
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -379,7 +345,7 @@ func (d *parDecoder) scheduleAhead() {
 		d.scheduleBGZF()
 		return
 	}
-	lookahead := d.workers + d.readAhead + 1
+	lookahead := d.opts.Workers + d.opts.ReadAhead + 1
 	limit := d.curGrid + lookahead
 	if !d.ratioInit {
 		// Until the first chunk confirms the observed compression ratio,
@@ -445,7 +411,7 @@ func (d *parDecoder) scheduleAhead() {
 // every block is a standalone gzip member, each task is bounded exactly by
 // the block's trailer and starts with an empty decode window.
 func (d *parDecoder) scheduleBGZF() {
-	lookahead := d.workers + d.readAhead + 1
+	lookahead := d.opts.Workers + d.opts.ReadAhead + 1
 	limit := d.curGrid + lookahead
 	for d.nextSched <= limit && d.nextSched < len(d.blocks) {
 		g := d.nextSched
@@ -546,18 +512,18 @@ func (d *parDecoder) cancelSkipped() {
 
 func (d *parDecoder) updateHist(out []byte) {
 	need := len(d.hist) + len(out)
-	if need <= d.histMax && need <= cap(d.hist) {
+	if need <= d.opts.WindowSize && need <= cap(d.hist) {
 		d.hist = append(d.hist, out...)
 		return
 	}
 	keep := need
-	if keep > d.histMax {
-		keep = d.histMax
+	if keep > d.opts.WindowSize {
+		keep = d.opts.WindowSize
 	}
-	if cap(d.hist) < d.histMax {
+	if cap(d.hist) < d.opts.WindowSize {
 		// Rare path (e.g. WindowSize larger than 32 KiB): allocate once at
 		// the full history capacity so later calls stay allocation-free.
-		nh := make([]byte, 0, max(d.histMax, 64<<10))
+		nh := make([]byte, 0, max(d.opts.WindowSize, 64<<10))
 		d.hist = append(nh, d.hist...)
 	}
 	// Shift the retained tail to the front in place, then append out.
@@ -579,7 +545,7 @@ func (d *parDecoder) updateHist(out []byte) {
 // outPrefix bytes into chunkOut, combining the prior history and the chunk
 // prefix.
 func (d *parDecoder) windowAt(chunkOut []byte, outPrefix int) []byte {
-	ws := d.ws
+	ws := d.opts.WindowSize
 	if outPrefix >= ws {
 		return chunkOut[outPrefix-ws : outPrefix]
 	}
@@ -610,7 +576,7 @@ func (d *parDecoder) resolveAutoTarget(bits, unc int64) {
 			estUnc = int64(float64(comp) / ratio)
 		}
 	}
-	target := resolveAutoChunk(d.workers, estUnc, d.opts.ChunkSize, ratio, true)
+	target := resolveAutoChunk(d.opts.Workers, estUnc, d.opts.ChunkSize, ratio, true)
 	if target != d.opts.ChunkSize {
 		// maxOut stays at the autoChunkMax guard computed at construction so
 		// worker goroutines never observe a changing cap.
@@ -687,53 +653,31 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	return out, nil
 }
 
-func (d *parDecoder) finishIndex() { d.cp.finish(d.curUnc) }
+func (d *parDecoder) finish() error {
+	d.finished = true
+	d.cp.finish(d.curUnc)
+	return nil
+}
 
 func (d *parDecoder) finishMember() error {
-	if d.raw {
-		d.finished = true
-		d.finishIndex()
-		return nil
+	if d.opts.raw {
+		return d.finish()
 	}
-	footerOff := (d.curBit + 7) / 8
-	if d.size >= 0 && footerOff+8 > d.size {
-		return io.ErrUnexpectedEOF
-	}
-	var foot [8]byte
-	if _, err := d.ra.ReadAt(foot[:], footerOff); err != nil {
-		return io.ErrUnexpectedEOF
-	}
-	if d.verifyCRC {
-		crc := le.Uint32(foot[0:4])
-		isz := le.Uint32(foot[4:8])
-		if crc != d.memberCrc || isz != d.memberSize {
-			return ErrChecksum
-		}
-	}
-	memberEnd := d.curUnc
-	d.memberCrc, d.memberSize = 0, 0
-	nextOff := footerOff + 8
-	if !d.ms {
-		d.finished = true
-		d.finishIndex()
-		return nil
-	}
-	_, deflateOff, err := parseMemberHeader(d.ra, d.size, nextOff)
-	if errors.Is(err, io.EOF) {
-		d.finished = true
-		d.finishIndex()
-		return nil
-	}
+	next, err := endMember(d.ra, d.size, d.curBit, d.verifyCRC, d.memberCrc, d.memberSize, d.ms)
 	if err != nil {
 		return err
+	}
+	d.memberCrc, d.memberSize = 0, 0
+	if next < 0 {
+		return d.finish()
 	}
 	for _, t := range d.pendingTasks {
 		t.cancelled.Store(true)
 	}
 	d.pendingTasks = make(map[int]*parTask)
 	d.gen++
-	d.memberStart = memberEnd
-	d.deflateBit = deflateOff * 8
+	d.memberStart = d.curUnc
+	d.deflateBit = next
 	d.curBit = d.deflateBit
 	d.curUnc = d.memberStart
 	d.hist = nil
@@ -770,9 +714,7 @@ func (d *parDecoder) finishBGZFBlock() error {
 	}
 	d.pendingTasks = make(map[int]*parTask)
 	if !d.ms || d.curGrid >= len(d.blocks) {
-		d.finished = true
-		d.finishIndex()
-		return nil
+		return d.finish()
 	}
 	b := d.blocks[d.curGrid]
 	d.curUnc = b.uncmp
