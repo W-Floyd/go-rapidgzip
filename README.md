@@ -122,7 +122,8 @@ interleaved samples) and in-process libraries (Go benchmark vs Python
 `rapidgzip.RapidgzipFile`) decode the same generated multi-block fixture, and
 the result is written to [BENCHMARKS.md](BENCHMARKS.md). Configure the fixture
 with `BENCH_SIZE_MB`, `BENCH_BLOCK_KIB`, and `BENCH_CORPUS` (defaults 64 MiB,
-64 KiB flushes, `mixed`).
+64 KiB flushes, `mixed`; `realistic` builds a mixed nginx-log / JSON / CSV /
+source-text / binary-blob corpus).
 
 Run `./scripts/bench-klauspost.sh` for a matched comparison against
 `github.com/klauspost/compress/gzip` and `github.com/klauspost/pgzip` on the

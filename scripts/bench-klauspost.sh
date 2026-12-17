@@ -49,7 +49,7 @@ cat >"$tmpmd" <<EOF
 - Go: \`$(go version)\`; platform: \`$(go env GOOS)/$(go env GOARCH)\`
 - \`-benchtime=$BENCHTIME\`
 
-**Fixture decode** (64 MiB multi-block, Go \`benchmarks/klauspost\`):
+**Fixture decode** (${BENCH_SIZE_MB} MiB multi-block, Go \`benchmarks/klauspost\`):
 
 | decoder | workers | ns/op | MB/s | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
