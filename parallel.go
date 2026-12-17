@@ -72,6 +72,9 @@ type parDecoder struct {
 	nextSched    int
 	gen          int64
 	pendingTasks map[int]*parTask
+
+	bgzf   bool
+	blocks []bgzfBlock
 }
 
 func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*parDecoder, Header, error) {
@@ -105,6 +108,21 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 	}
 	workers := opts.Workers
 	avail := end - deflateOff
+	var bgzfBlocks []bgzfBlock
+	bgzfMode := false
+	if _, _, _, ok := isBGZFHeader(ra, end, base); ok {
+		blocks, _, berr := buildBGZFTable(boundedReaderAt{ra: ra, end: end}, end-base)
+		if berr != nil {
+			return nil, Header{}, berr
+		}
+		if base != 0 {
+			// BGZF detection is only supported from offset 0; block table
+			// offsets are relative to the start of the file.
+			return nil, Header{}, fmt.Errorf("%w: BGZF with non-zero base", ErrHeader)
+		}
+		bgzfBlocks = blocks
+		bgzfMode = true
+	}
 	step := int64(opts.ChunkSize)
 	if step < 32<<10 {
 		step = 32 << 10
@@ -143,6 +161,8 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts Options, ix *Index) (*p
 		curBit:       deflateOff * 8,
 		curUnc:       0,
 		pendingTasks: make(map[int]*parTask),
+		bgzf:         bgzfMode,
+		blocks:       bgzfBlocks,
 	}
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
@@ -224,6 +244,10 @@ func (d *parDecoder) scheduleAhead() {
 	if d.closed {
 		return
 	}
+	if d.bgzf {
+		d.scheduleBGZF()
+		return
+	}
 	lookahead := d.workers + d.readAhead + 1
 	limit := d.curGrid + lookahead
 	for d.nextSched <= limit {
@@ -259,6 +283,34 @@ func (d *parDecoder) scheduleAhead() {
 	}
 }
 
+// scheduleBGZF queues one exact task per forthcoming BGZF block. Because
+// every block is a standalone gzip member, each task is bounded exactly by
+// the block's trailer and starts with an empty decode window.
+func (d *parDecoder) scheduleBGZF() {
+	lookahead := d.workers + d.readAhead + 1
+	limit := d.curGrid + lookahead
+	for d.nextSched <= limit && d.nextSched < len(d.blocks) {
+		g := d.nextSched
+		b := d.blocks[g]
+		t := &parTask{
+			grid:     g,
+			gen:      d.gen,
+			done:     make(chan struct{}),
+			exact:    true,
+			startBit: b.deflateOff * 8,
+			stopBit:  (b.blockEnd - 8) * 8,
+		}
+		d.pendingTasks[g] = t
+		select {
+		case d.chCh <- t:
+		case <-d.ctx.Done():
+			close(t.done)
+			return
+		}
+		d.nextSched++
+	}
+}
+
 // acquireChunk returns a chunk whose startBit == d.curBit, using a completed
 // speculative task when one lines up, or a synchronous decode otherwise.
 func (d *parDecoder) acquireChunk() (*chunk, error) {
@@ -277,11 +329,19 @@ func (d *parDecoder) acquireChunk() (*chunk, error) {
 		}
 	}
 	if ch == nil {
-		stopBit := d.gridBit(g + 1)
-		if stopBit > d.size*8 {
-			stopBit = d.size * 8
+		if d.bgzf {
+			if g >= len(d.blocks) {
+				return nil, io.EOF
+			}
+			b := d.blocks[g]
+			ch = decodeSegment(d.ra, b.blockEnd-8, d.curBit, (b.blockEnd-8)*8, d.maxOut, d.keepIndex)
+		} else {
+			stopBit := d.gridBit(g + 1)
+			if stopBit > d.size*8 {
+				stopBit = d.size * 8
+			}
+			ch = decodeSegment(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex)
 		}
-		ch = decodeSegment(d.ra, d.size, d.curBit, stopBit, d.maxOut, d.keepIndex)
 		if ch.err != nil {
 			return nil, ch.err
 		}
@@ -347,6 +407,9 @@ func (d *parDecoder) windowAt(chunkOut []byte, outPrefix int) []byte {
 func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 	var out []byte
 	if ch.markers.hasMarkers() {
+		if d.bgzf {
+			return nil, fmt.Errorf("%w: BGZF block references previous block", ErrCorrupt)
+		}
 		var err error
 		out, err = ch.markers.applyWindow(d.hist, nil)
 		if err != nil {
@@ -449,6 +512,43 @@ func (d *parDecoder) finishMember() error {
 	return nil
 }
 
+// finishBGZFBlock validates the trailer of the just-decoded standalone block
+// and advances to the next block in the table.
+func (d *parDecoder) finishBGZFBlock() error {
+	if d.curGrid < len(d.blocks) {
+		b := d.blocks[d.curGrid]
+		if b.blockEnd-8 != (d.curBit+7)/8 {
+			return fmt.Errorf("%w: BGZF block %d ended at %d, want %d", ErrCorrupt, d.curGrid, (d.curBit+7)/8, b.blockEnd-8)
+		}
+		if d.verifyCRC {
+			var foot [8]byte
+			if _, err := d.ra.ReadAt(foot[:], b.blockEnd-8); err != nil {
+				return io.ErrUnexpectedEOF
+			}
+			if le.Uint32(foot[0:4]) != d.memberCrc || le.Uint32(foot[4:8]) != d.memberSize {
+				return ErrChecksum
+			}
+		}
+	}
+	d.curGrid++
+	for _, t := range d.pendingTasks {
+		t.cancelled.Store(true)
+	}
+	d.pendingTasks = make(map[int]*parTask)
+	if !d.ms || d.curGrid >= len(d.blocks) {
+		d.finished = true
+		d.finishIndex()
+		return nil
+	}
+	b := d.blocks[d.curGrid]
+	d.curUnc = b.uncmp
+	d.hist = nil
+	d.curBit = b.deflateOff * 8
+	d.memberCrc, d.memberSize = 0, 0
+	d.nextSched = d.curGrid
+	return nil
+}
+
 // next returns the next chunk of resolved uncompressed bytes, or io.EOF at
 // the end of the (multi-member) stream.
 func (d *parDecoder) next() ([]byte, error) {
@@ -471,11 +571,20 @@ func (d *parDecoder) next() ([]byte, error) {
 			return nil, err
 		}
 		if ch.final {
-			if err := d.finishMember(); err != nil {
+			if d.bgzf {
+				if err := d.finishBGZFBlock(); err != nil {
+					d.fatal = err
+					return nil, err
+				}
+			} else if err := d.finishMember(); err != nil {
 				d.fatal = err
 				return nil, err
 			}
 		} else {
+			if d.bgzf {
+				d.fatal = fmt.Errorf("%w: BGZF block %d did not terminate", ErrCorrupt, d.curGrid)
+				return nil, d.fatal
+			}
 			d.curGrid = d.gridIndex(d.curBit)
 			d.cancelSkipped()
 			// If the confirmed position moved past the point where the next

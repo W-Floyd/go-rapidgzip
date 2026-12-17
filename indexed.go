@@ -422,6 +422,9 @@ func (d *indexedDecoder) skip(n int64) error {
 // index and/or validating CRCs. It uses the streaming decoder to visit every
 // block boundary.
 func scanGzip(ra io.ReaderAt, size int64, opts Options) (*Index, error) {
+	if _, _, _, ok := isBGZFHeader(ra, size, 0); ok {
+		return buildBGZFIndex(ra, size, opts)
+	}
 	ws := opts.WindowSize
 	if ws <= 0 {
 		ws = maxMatchOffset
