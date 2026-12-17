@@ -214,10 +214,28 @@ func newBitReaderBuf(src io.ReaderAt, size int64, bitPos int64, buf []byte) *bit
 	return &bitReader{src: src, size: size, bitPos: bitPos, buf: buf}
 }
 
+// viewerAt is a source that lends its own buffered bytes instead of copying
+// them into the bitReader's buffer.
+type viewerAt interface {
+	// viewAt returns up to n bytes at off, valid until the next call.
+	viewAt(off int64, n int) ([]byte, error)
+}
+
 func (br *bitReader) byteAt(off int64) (byte, error) {
 	if off < br.bufOff || off >= br.bufOff+int64(br.bufLen) {
 		if off < 0 || (br.size >= 0 && off >= br.size) {
 			return 0, io.ErrUnexpectedEOF
+		}
+		if v, ok := br.src.(viewerAt); ok {
+			b, err := v.viewAt(off, 64<<10)
+			if len(b) == 0 {
+				if err == nil || err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, err
+			}
+			br.buf, br.bufOff, br.bufLen = b, off, len(b)
+			return b[0], nil
 		}
 		if br.buf == nil {
 			br.buf = make([]byte, 64<<10)

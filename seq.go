@@ -93,8 +93,15 @@ func (s *seqReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	b, err := s.viewAt(off, len(p))
+	return copy(p, b), err
+}
+
+// viewAt returns up to n buffered bytes at off without copying them; they
+// stay valid until the next call. A short result carries the error.
+func (s *seqReaderAt) viewAt(off int64, n int) ([]byte, error) {
 	if off < s.base {
-		return 0, errors.New("gzip: non-monotonic sequential read")
+		return nil, errors.New("gzip: non-monotonic sequential read")
 	}
 	if off > s.base {
 		drop := off - s.base
@@ -104,10 +111,10 @@ func (s *seqReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			s.base = off
 			if remain > 0 {
 				if s.err != nil {
-					return 0, s.err
+					return nil, s.err
 				}
 				if s.eof {
-					return 0, io.EOF
+					return nil, io.EOF
 				}
 				if _, derr := io.CopyN(io.Discard, s.r, remain); derr != nil {
 					if derr == io.EOF || derr == io.ErrUnexpectedEOF {
@@ -122,17 +129,17 @@ func (s *seqReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			s.base = off
 		}
 	}
-	if len(s.buf) < len(p) && !s.eof && s.err == nil {
-		if cap(s.buf) < len(p) {
-			nb := make([]byte, len(s.buf), max(len(p), 2*cap(s.buf)))
+	if len(s.buf) < n && !s.eof && s.err == nil {
+		if cap(s.buf) < n {
+			nb := make([]byte, len(s.buf), max(n, 2*cap(s.buf)))
 			copy(nb, s.buf)
 			s.buf = nb
 		}
 		valid := len(s.buf)
-		s.buf = s.buf[:len(p)]
-		for valid < len(p) && !s.eof && s.err == nil {
-			n, rerr := s.r.Read(s.buf[valid:])
-			valid += n
+		s.buf = s.buf[:n]
+		for valid < n && !s.eof && s.err == nil {
+			k, rerr := s.r.Read(s.buf[valid:])
+			valid += k
 			if rerr != nil {
 				if rerr == io.EOF {
 					s.eof = true
@@ -140,23 +147,22 @@ func (s *seqReaderAt) ReadAt(p []byte, off int64) (int, error) {
 					s.err = rerr
 				}
 			}
-			if n == 0 && rerr == nil {
+			if k == 0 && rerr == nil {
 				break
 			}
 		}
 		s.buf = s.buf[:valid]
 	}
-	n := copy(p, s.buf)
-	if n < len(p) {
-		if s.err != nil {
-			return n, s.err
-		}
-		if s.eof {
-			return n, io.EOF
-		}
-		return n, io.ErrNoProgress
+	if len(s.buf) >= n {
+		return s.buf[:n], nil
 	}
-	return n, nil
+	if s.err != nil {
+		return s.buf, s.err
+	}
+	if s.eof {
+		return s.buf, io.EOF
+	}
+	return s.buf, io.ErrNoProgress
 }
 
 // remainingFrom returns buffered bytes at and after off, then trims the
@@ -206,14 +212,14 @@ func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 	d.finished = false
 	d.err = nil
 	d.produced = 0
-	// The previous member's output has all been returned, so its ring and
-	// input buffer can be reused.
-	var hist, buf []byte
+	// The previous member's output has all been returned, so its ring can
+	// be reused.
+	var hist []byte
 	if d.inf != nil {
-		hist, buf = d.inf.dict.hist, d.inf.br.buf
+		hist = d.inf.dict.hist
 	}
 	d.inf = &inflater{
-		br:    newBitReaderBuf(d.adapter, -1, 0, buf),
+		br:    newBitReader(d.adapter, -1, 0),
 		pause: true,
 		sink: func(b []byte) error {
 			d.pending = b
