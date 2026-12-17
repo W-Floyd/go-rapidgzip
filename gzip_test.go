@@ -95,6 +95,10 @@ func TestSourceErrorPropagates(t *testing.T) {
 		{"gzip", gzComp, func(_ io.Reader, ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
 			return NewReaderAt(ra, size, opts...)
 		}},
+		// Fails at 12, inside FEXTRA.
+		{"gzip-header-flags", gzipWithAllHeaderFlags(t, payload), func(_ io.Reader, ra io.ReaderAt, size int64, opts ...Option) (*Reader, error) {
+			return NewReaderAt(ra, size, opts...)
+		}},
 		{"gzip-stream", gzComp, func(r io.Reader, _ io.ReaderAt, _ int64, opts ...Option) (*Reader, error) {
 			return NewReaderWithOptions(r, opts...)
 		}},
@@ -106,7 +110,7 @@ func TestSourceErrorPropagates(t *testing.T) {
 		}},
 	} {
 		for _, workers := range []int{1, 4} {
-			for _, at := range []int64{4, int64(len(tc.comp) / 2)} {
+			for _, at := range []int64{4, 12, int64(len(tc.comp) / 2)} {
 				src := failAt{data: tc.comp, off: at}
 				r, err := tc.open(io.NewSectionReader(src, 0, int64(len(tc.comp))), src, int64(len(tc.comp)), WithWorkers(workers))
 				if err == nil {

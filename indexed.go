@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+// readFullAt is ra.ReadAt that treats a short read as io.ErrUnexpectedEOF and
+// passes other source errors through.
+func readFullAt(ra io.ReaderAt, b []byte, off int64) error {
+	n, err := ra.ReadAt(b, off)
+	if n == len(b) {
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 // parseMemberHeader parses the gzip member header beginning at off, returning
 // the parsed Header, the byte offset of the first deflate byte, and the offset
 // of the next member's header start (after the trailer, which is not read
@@ -35,10 +48,8 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 	if buf[0] != gzipID1 || buf[1] != gzipID2 || buf[2] != gzipDeflate {
 		return hdr, off, ErrHeader
 	}
+	// Reserved FLG bits are ignored, as compress/gzip does.
 	flg := buf[3]
-	if flg&0xe0 != 0 {
-		return hdr, off, ErrHeader
-	}
 	if t := int64(le.Uint32(buf[4:8])); t > 0 {
 		hdr.ModTime = time.Unix(t, 0)
 	}
@@ -50,8 +61,8 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 			return nil, io.ErrUnexpectedEOF
 		}
 		b := make([]byte, n)
-		if _, err := ra.ReadAt(b, pos); err != nil {
-			return nil, io.ErrUnexpectedEOF
+		if err := readFullAt(ra, b, pos); err != nil {
+			return nil, err
 		}
 		pos += int64(n)
 		digest = crc32.Update(digest, crc32.IEEETable, b)
@@ -64,8 +75,8 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 			if size >= 0 && pos >= size {
 				return "", io.ErrUnexpectedEOF
 			}
-			if _, err := ra.ReadAt(b[:], pos); err != nil {
-				return "", io.ErrUnexpectedEOF
+			if err := readFullAt(ra, b[:], pos); err != nil {
+				return "", err
 			}
 			pos++
 			digest = crc32.Update(digest, crc32.IEEETable, b[:])
@@ -124,8 +135,8 @@ func parseMemberHeader(ra io.ReaderAt, size int64, off int64) (Header, int64, er
 		if size >= 0 && pos+2 > size {
 			return hdr, off, io.ErrUnexpectedEOF
 		}
-		if _, err := ra.ReadAt(b[:], pos); err != nil {
-			return hdr, off, io.ErrUnexpectedEOF
+		if err := readFullAt(ra, b[:], pos); err != nil {
+			return hdr, off, err
 		}
 		pos += 2
 		if le.Uint16(b[:]) != uint16(digest) {
@@ -166,11 +177,8 @@ func readTrailer(ra io.ReaderAt, size, off int64, verify bool, crc, isize uint32
 		return io.ErrUnexpectedEOF
 	}
 	var foot [8]byte
-	if n, err := ra.ReadAt(foot[:], off); n < len(foot) {
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		return io.ErrUnexpectedEOF
+	if err := readFullAt(ra, foot[:], off); err != nil {
+		return err
 	}
 	if verify && (le.Uint32(foot[0:4]) != crc || le.Uint32(foot[4:8]) != isize) {
 		return ErrChecksum

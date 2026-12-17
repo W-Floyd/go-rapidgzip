@@ -83,6 +83,8 @@ func FuzzReaderDecode(f *testing.F) {
 	f.Add([]byte("not gzip"))
 	f.Add(gz(f, nil, stdgzip.DefaultCompression))
 	f.Add(gzipWithAllHeaderFlags(f, []byte("header flags payload")))
+	// Reserved FLG bit (0x40): compress/gzip accepts it.
+	f.Add([]byte("\x1f\x8b\bA000000\x030\x00\x00\x00\x00\x00\x00\x00\x00"))
 	f.Add(append(append([]byte{}, gz(f, []byte("member one "), stdgzip.DefaultCompression)...), gz(f, []byte("member two"), stdgzip.DefaultCompression)...))
 	f.Add(append(gz(f, []byte("trailing zeros"), stdgzip.DefaultCompression), 0, 0, 0, 0))
 	f.Add(rawDeflateGzip(f, makePayload(7, 50000), flate.NoCompression))
