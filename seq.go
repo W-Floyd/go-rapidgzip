@@ -166,7 +166,10 @@ type seqDecoder struct {
 	pb       *pushbackReader
 	adapter  *seqReaderAt
 	inf      *inflater
-	pending  []byte
+	chunks   [][]byte
+	head     int
+	off      int
+	free     [][]byte
 	finished bool
 	err      error
 }
@@ -180,13 +183,31 @@ func newSeqDecoder(pb *pushbackReader) *seqDecoder {
 func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 	_ = dict
 	d.adapter = newSeqReaderAt(r)
-	d.pending = d.pending[:0]
+	d.chunks = d.chunks[:0]
+	d.head = 0
+	d.off = 0
 	d.finished = false
 	d.err = nil
 	d.inf = &inflater{
 		br: newBitReader(d.adapter, -1, 0),
 		sink: func(b []byte) error {
-			d.pending = append(d.pending, b...)
+			if len(b) == 0 {
+				return nil
+			}
+			var c []byte
+			if n := len(d.free); n > 0 {
+				c = d.free[n-1]
+				d.free = d.free[:n-1]
+				if cap(c) < len(b) {
+					c = make([]byte, len(b))
+				} else {
+					c = c[:len(b)]
+				}
+			} else {
+				c = make([]byte, len(b))
+			}
+			copy(c, b)
+			d.chunks = append(d.chunks, c)
 			return nil
 		},
 	}
@@ -233,7 +254,8 @@ func (d *seqDecoder) Read(p []byte) (int, error) {
 	if d.err != nil {
 		return 0, d.err
 	}
-	for len(d.pending) == 0 {
+	d.advance()
+	for d.head == len(d.chunks) {
 		if d.finished {
 			return 0, io.EOF
 		}
@@ -241,7 +263,7 @@ func (d *seqDecoder) Read(p []byte) (int, error) {
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				d.finish()
-				if len(d.pending) == 0 {
+				if d.head == len(d.chunks) {
 					return 0, io.EOF
 				}
 				break
@@ -251,18 +273,35 @@ func (d *seqDecoder) Read(p []byte) (int, error) {
 		}
 		if d.inf.final {
 			d.finish()
-			if len(d.pending) == 0 {
+			if d.head == len(d.chunks) {
 				return 0, io.EOF
 			}
 			break
 		}
+		d.advance()
 	}
-	n := copy(p, d.pending)
-	d.pending = d.pending[n:]
-	if len(d.pending) == 0 {
-		d.pending = d.pending[:0]
-	}
+	c := d.chunks[d.head]
+	n := copy(p, c[d.off:])
+	d.off += n
+	d.advance()
 	return n, nil
+}
+
+// advance recycles fully consumed chunks at the head of the queue.
+func (d *seqDecoder) advance() {
+	for d.head < len(d.chunks) && d.off == len(d.chunks[d.head]) {
+		d.free = append(d.free, d.chunks[d.head])
+		d.chunks[d.head] = nil
+		d.head++
+		d.off = 0
+	}
+	if d.head == len(d.chunks) {
+		d.chunks = d.chunks[:0]
+		d.head = 0
+	} else if d.head > 32 && d.head*2 >= len(d.chunks) {
+		d.chunks = append(d.chunks[:0], d.chunks[d.head:]...)
+		d.head = 0
+	}
 }
 
 func (d *seqDecoder) Close() error {
