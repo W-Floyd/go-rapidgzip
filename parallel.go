@@ -326,19 +326,25 @@ func (d *parDecoder) runTask(t *parTask, sc *decodeScratch) {
 	if t.cancelled.Load() {
 		return
 	}
-	hintTarget := t.hintTarget
-	if hintTarget <= 0 {
-		hintTarget = d.opts.ChunkSize
-	}
-	if d.autoChunk && hintTarget < autoChunkMax {
-		hintTarget = autoChunkMax
-	}
-	sc.outHint = hintTarget + hintTarget/4 + 64<<10
+	sc.outHint = outHintFor(t.hintTarget, d.autoChunk, d.opts.ChunkSize)
 	if sc.outHint > d.maxOut {
 		sc.outHint = d.maxOut
 	}
 	t.ch = decodeSegmentScratch(d.ra, d.size, start, t.stopBit, t.targetOut, d.maxOut, d.markMode, sc)
 	t.ch.finalizeOutput()
+}
+
+// outHintFor returns the initial output-buffer capacity hint for a task. An
+// auto-tuned decoder uses the resolved chunk size rather than autoChunkMax so
+// output buffers are not over-allocated by 2x or more at high worker counts.
+func outHintFor(hintTarget int, auto bool, chunkSize int) int {
+	if hintTarget <= 0 {
+		hintTarget = chunkSize
+	}
+	if hintTarget <= 0 {
+		hintTarget = 1 << 20
+	}
+	return hintTarget + hintTarget/4 + 64<<10
 }
 
 func (d *parDecoder) stop() {
@@ -916,6 +922,7 @@ func (d *parDecoder) next() ([]byte, error) {
 						stopBit:     stopBit,
 						searchBit:   d.curBit,
 						searchLimit: stopBit,
+						hintTarget:  d.opts.ChunkSize,
 					}
 					d.pendingTasks[d.curGrid] = nt
 					select {

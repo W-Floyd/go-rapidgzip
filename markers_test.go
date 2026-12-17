@@ -26,3 +26,17 @@ func TestEnsureCapRecyclesIntoPool(t *testing.T) {
 		t.Fatalf("len %d changed", len(bw.out))
 	}
 }
+
+func TestOutHintForAutoUsesChunkSize(t *testing.T) {
+	hint := outHintFor(0, true, 2<<20)
+	want := (2 << 20) + (2<<20)/4 + 64<<10
+	if hint != want {
+		t.Fatalf("outHintFor auto = %d, want %d", hint, want)
+	}
+	if hint >= outHintFor(0, true, autoChunkMax) {
+		t.Fatalf("auto hint at 2 MiB unexpectedly >= autoChunkMax hint")
+	}
+	if got := outHintFor(1<<20, false, 0); got != (1<<20)+(1<<20)/4+64<<10 {
+		t.Fatalf("explicit hint = %d", got)
+	}
+}
