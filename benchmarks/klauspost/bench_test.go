@@ -114,7 +114,7 @@ func BenchmarkRapidgzipParallelDecode(b *testing.B) {
 		workers = 4
 	}
 	benchmarkDecode(b, comp, len(payload), func(r io.Reader) (io.ReadCloser, error) {
-		return rapidgzip.NewReaderWithOptions(r, rapidgzip.WithWorkers(workers), rapidgzip.WithChunkSize(1<<20))
+		return rapidgzip.NewReaderWithOptions(r, rapidgzip.WithWorkers(workers))
 	})
 }
 
@@ -177,7 +177,7 @@ func BenchmarkFixtureDecoders(b *testing.B) {
 		b.Run(fmt.Sprintf("rapidgzip/workers=%d", workers), func(b *testing.B) {
 			benchmarkDecode(b, comp, n, func(r io.Reader) (io.ReadCloser, error) {
 				return rapidgzip.NewReaderWithOptions(r,
-					rapidgzip.WithWorkers(workers), rapidgzip.WithChunkSize(1<<20))
+					rapidgzip.WithWorkers(workers))
 			})
 		})
 	}
