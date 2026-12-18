@@ -6,5 +6,6 @@
 // have the same signatures and behavior. Parallel decompression is enabled
 // by default for [NewReader]; use [NewReaderWithOptions] to tune it.
 //
-// Encoding is not implemented.
+// Compression is not implemented. ParseBlocks and EmitBlock take a DEFLATE
+// stream apart into blocks and tokens and write it back bit for bit.
 package gzip

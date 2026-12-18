@@ -556,3 +556,57 @@ func BenchmarkInflateChunk(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkParseBlocks compares ParseBlocks with the dictionary-mode
+// inflater, single-threaded, on the same streams; MB/s is plain text.
+func BenchmarkParseBlocks(b *testing.B) {
+	exe, err := os.Executable()
+	if err != nil {
+		b.Fatal(err)
+	}
+	bin, err := os.ReadFile(exe)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const size = 16 << 20
+	for _, c := range []struct {
+		name  string
+		plain []byte
+		level int
+	}{
+		{"text", fixtureChunk("text", 1, size), flate.DefaultCompression},
+		{"realistic", fixtureChunk("realistic", 1, size), flate.DefaultCompression},
+		{"binary", bin[:min(len(bin), size)], flate.DefaultCompression},
+		{"stored", fixtureChunk("random", 1, size), flate.DefaultCompression},
+	} {
+		var buf bytes.Buffer
+		w, _ := flate.NewWriter(&buf, c.level)
+		_, _ = w.Write(c.plain)
+		_ = w.Close()
+		comp := buf.Bytes()
+		b.Run(c.name+"/parse", func(b *testing.B) {
+			b.SetBytes(int64(len(c.plain)))
+			for b.Loop() {
+				if _, _, _, err := ParseBlocks(bytes.NewReader(comp), int64(len(comp)), 0, nil, func(*Block, []byte) error { return nil }); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(c.name+"/inflate", func(b *testing.B) {
+			b.SetBytes(int64(len(c.plain)))
+			for b.Loop() {
+				inf, err := newInflater(bytes.NewReader(comp), int64(len(comp)), 0, nil, maxMatchOffset, func([]byte) error { return nil })
+				if err != nil {
+					b.Fatal(err)
+				}
+				for {
+					if err := inf.nextBlock(); err == io.EOF {
+						break
+					} else if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -153,6 +153,7 @@ type block struct {
 	toks     []tok
 	litLens  []uint8
 	distLens []uint8
+	header   func(w *bitWriter, litLens, distLens []uint8) // nil: writeDynamicHeader
 }
 
 func fixedLengths() (lit, dist []uint8) {
@@ -224,7 +225,11 @@ func craft(t testing.TB, blocks []block) (comp, want []byte) {
 			}
 		}
 		if b.kind == 2 {
-			writeDynamicHeader(&w, litLens, distLens)
+			if b.header != nil {
+				b.header(&w, litLens, distLens)
+			} else {
+				writeDynamicHeader(&w, litLens, distLens)
+			}
 		}
 		lc, dc := canonical(litLens), canonical(distLens)
 		for _, tk := range b.toks {

@@ -60,6 +60,28 @@ _, err = io.Copy(os.Stdout, r)
 r, err = gzip.NewRawReaderAt(ra, size, gzip.WithIndex(ix))
 ```
 
+## Block and token parse
+
+`ParseBlocks` parses a raw DEFLATE stream from any block boundary, given the
+32 KiB of plain text before it (a `Checkpoint`'s bit and window will do),
+into blocks that account for every bit: each `Block` keeps its header bits
+as written (including the encoder's choice of code-length repeat codes), a
+stored block's padding bits, and a Huffman block's tokens (literals,
+matches, end-of-block; a length 258 written as code 284 plus 31 is marked).
+`EmitBlock` writes a block back through a `BitWriter`, which can start
+mid-byte, so parsing then emitting reproduces the stream byte for byte.
+
+```go
+w := gzip.NewBitWriter(nil, 0, uint(startBit&7))
+end, trailing, n, err := gzip.ParseBlocks(ra, size, startBit, window,
+    func(b *gzip.Block, plain []byte) error {
+        return gzip.EmitBlock(w, b, plain) // b and plain are valid only here
+    })
+w.WriteBits(uint64(trailing), uint(n)) // bits after the final block
+```
+
+Single-threaded, it parses at 55-65% of the speed of decoding the same stream.
+
 ## Live checkpoints
 
 `WithLiveCheckpoints` reports block boundaries in stream order on every
