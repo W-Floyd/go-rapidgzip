@@ -254,14 +254,13 @@ func (br *bitReader) byteAt(off int64) (byte, error) {
 			br.buf, br.bufOff, br.bufLen = b, off, len(b)
 			return b[0], nil
 		}
-		if br.buf == nil {
+		// Start small and double: a chunk of a tiny member must not copy
+		// 64 KiB it will never decode.
+		want := min(max(2*br.bufLen, 4<<10), 64<<10)
+		if cap(br.buf) < want {
 			br.buf = make([]byte, 64<<10)
-		} else if len(br.buf) != 64<<10 {
-			br.buf = br.buf[:cap(br.buf)]
-			if len(br.buf) < 64<<10 {
-				br.buf = make([]byte, 64<<10)
-			}
 		}
+		br.buf = br.buf[:want]
 		n, err := br.src.ReadAt(br.buf, off)
 		if n == 0 {
 			if err == io.EOF {
@@ -567,6 +566,17 @@ type inflater struct {
 	// dictionary is bypassed and output is written into bw.out with window
 	// references recorded as spans.
 	bw *byteWriter
+}
+
+// reset prepares a reused inflater for a new stream read by br. Huffman
+// tables and code-length scratch are rebuilt by every block before use, so
+// they keep their allocations; the dictionary is the caller's to init.
+func (f *inflater) reset(br *bitReader) {
+	f.br = br
+	f.final, f.emitted = false, 0
+	f.sink, f.bw, f.pause, f.unchecked = nil, nil, false, false
+	f.resume, f.top, f.hd = resumeNone, nil, nil
+	f.copyDist, f.copyLen, f.storedLeft = 0, 0, 0
 }
 
 func newInflater(src io.ReaderAt, size int64, bitPos int64, dict []byte, windowSize int, sink func([]byte) error) (*inflater, error) {

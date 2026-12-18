@@ -102,6 +102,7 @@ type decodeScratch struct {
 	marks   []blockMark
 	findBuf []byte
 	outHint int // initial output buffer capacity hint for the next chunk
+	inf     *inflater
 
 	unchecked bool // decode with WithUnsafeDecode's loops
 }
@@ -167,11 +168,20 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		ch.spans = bw.spans
 	}()
 	br := newBitReaderBuf(ra, size, startBit, bitBuf)
-	inf := &inflater{
-		br:        br,
-		bw:        bw,
-		unchecked: sc != nil && sc.unchecked,
+	// The inflater is ~19 KB of tables: reuse the scratch's, which matters
+	// for streams of many tiny members, one chunk each.
+	var inf *inflater
+	if sc != nil {
+		if sc.inf == nil {
+			sc.inf = &inflater{}
+		}
+		inf = sc.inf
+		defer func() { inf.br, inf.bw = nil, nil }()
+	} else {
+		inf = &inflater{}
 	}
+	inf.reset(br)
+	inf.bw, inf.unchecked = bw, sc != nil && sc.unchecked
 	if err := inf.br.init(startBit); err != nil {
 		ch.err = err
 		ch.out = nil

@@ -378,42 +378,24 @@ func (d *parDecoder) scheduleAhead() {
 	}
 	for d.nextSched <= limit {
 		g := d.nextSched
-		var pStart, pNext int64
-		t := &parTask{
-			grid: g,
-			gen:  d.gen,
-			done: make(chan struct{}),
-		}
 		if g == 0 {
-			// The first chunk has no observed ratio yet: decode directly from
-			// the member start until ChunkSize output bytes then anchor the
-			// adaptive grid at the confirmed end boundary.
-			t.exact = true
-			t.startBit = d.deflateBit
-			t.targetOut = d.opts.ChunkSize
-			if d.autoChunk {
-				t.targetOut = min(autoChunkProbe, d.opts.ChunkSize)
-			}
-			t.hintTarget = d.opts.ChunkSize
-			d.pendingTasks[g] = t
-			select {
-			case d.chCh <- t:
-			case <-d.ctx.Done():
-				close(t.done)
-				return
-			}
+			// The first chunk of a member starts exactly at its deflate
+			// start and nothing else is scheduled until it confirms the
+			// ratio, so acquireChunk decodes it on this goroutine: a worker
+			// would add a handoff per member and no parallelism.
 			d.nextSched++
 			continue
 		}
 		d.ensureGrid(g + 1)
-		pStart = d.gridBit(g)
+		pStart := d.gridBit(g)
 		if d.size >= 0 && pStart >= d.size*8 {
 			break
 		}
-		pNext = d.gridBit(g + 1)
+		pNext := d.gridBit(g + 1)
 		if d.size >= 0 && pNext > d.size*8 {
 			pNext = d.size * 8
 		}
+		t := &parTask{grid: g, gen: d.gen, done: make(chan struct{})}
 		t.stopBit = pNext
 		t.searchBit = pStart
 		t.searchLimit = pNext

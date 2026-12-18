@@ -90,15 +90,21 @@ func newSeqReaderAt(r io.Reader) *seqReaderAt {
 // ReadAt fills p with bytes starting at off. off must be >= base and must not
 // move backwards; bitReader only issues forward sequential requests.
 func (s *seqReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+	n := 0
+	for n < len(p) {
+		b, err := s.viewAt(off+int64(n), len(p)-n)
+		n += copy(p[n:], b)
+		if err != nil {
+			return n, err
+		}
 	}
-	b, err := s.viewAt(off, len(p))
-	return copy(p, b), err
+	return n, nil
 }
 
 // viewAt returns up to n buffered bytes at off without copying them; they
-// stay valid until the next call. A short result carries the error.
+// stay valid until the next call. It reads from the source only when nothing
+// is buffered at off, so a short result without an error is possible after
+// adopting a previous member's read-ahead.
 func (s *seqReaderAt) viewAt(off int64, n int) ([]byte, error) {
 	if off < s.base {
 		return nil, errors.New("gzip: non-monotonic sequential read")
@@ -129,7 +135,7 @@ func (s *seqReaderAt) viewAt(off int64, n int) ([]byte, error) {
 			s.base = off
 		}
 	}
-	if len(s.buf) < n && !s.eof && s.err == nil {
+	if len(s.buf) == 0 && !s.eof && s.err == nil {
 		if cap(s.buf) < n {
 			nb := make([]byte, len(s.buf), max(n, 2*cap(s.buf)))
 			copy(nb, s.buf)
@@ -156,6 +162,9 @@ func (s *seqReaderAt) viewAt(off int64, n int) ([]byte, error) {
 	if len(s.buf) >= n {
 		return s.buf[:n], nil
 	}
+	if len(s.buf) > 0 {
+		return s.buf, nil
+	}
 	if s.err != nil {
 		return s.buf, s.err
 	}
@@ -166,15 +175,15 @@ func (s *seqReaderAt) viewAt(off int64, n int) ([]byte, error) {
 }
 
 // remainingFrom returns buffered bytes at and after off, then trims the
-// buffer to end at off.
-func (s *seqReaderAt) remainingFrom(off int64) []byte {
+// buffer to end at off. ok is false when off is outside the buffer.
+func (s *seqReaderAt) remainingFrom(off int64) (out []byte, ok bool) {
 	if off < s.base || off > s.base+int64(len(s.buf)) {
-		return nil
+		return nil, false
 	}
 	i := int(off - s.base)
-	out := s.buf[i:]
+	out = s.buf[i:]
 	s.buf = s.buf[:i]
-	return out
+	return out, true
 }
 
 // seqDecoder is the sequential deflate decompressor used by the non-parallel
@@ -192,6 +201,7 @@ type seqDecoder struct {
 	// block, when set, is called before each block with its bit offset from
 	// the last Reset and the bytes decoded before it.
 	block func(bit, produced int64)
+	sink  func([]byte) error
 }
 
 func newSeqDecoder(pb *pushbackReader, windowSize int) *seqDecoder {
@@ -208,26 +218,31 @@ func (d *seqDecoder) Reset(r io.Reader, dict []byte) error {
 		d.pb = pb
 	}
 	d.adapter = newSeqReaderAt(r)
+	if pb, ok := r.(*pushbackReader); ok && len(pb.buf) > 0 {
+		// Take over the previous member's read-ahead rather than copying it
+		// through Read: with many tiny members that copy dominates.
+		d.adapter.buf = pb.buf
+		pb.off += int64(len(pb.buf))
+		pb.buf = nil
+	}
 	d.pending = nil
 	d.finished = false
 	d.err = nil
 	d.produced = 0
 	// The previous member's output has all been returned, so its ring can
 	// be reused.
-	var hist []byte
-	if d.inf != nil {
-		hist = d.inf.dict.hist
-	}
-	d.inf = &inflater{
-		br:    newBitReader(d.adapter, -1, 0),
-		pause: true,
-		sink: func(b []byte) error {
+	// Reusing the inflater keeps per-member allocation off streams of many
+	// tiny members.
+	if d.inf == nil {
+		d.inf = &inflater{}
+		d.sink = func(b []byte) error {
 			d.pending = b
 			d.produced += int64(len(b))
 			return nil
-		},
+		}
 	}
-	d.inf.dict.hist = hist
+	d.inf.reset(newBitReader(d.adapter, -1, 0))
+	d.inf.pause, d.inf.sink = true, d.sink
 	d.inf.dict.init(d.ws, nil)
 	if err := d.inf.br.init(0); err != nil {
 		d.err = err
@@ -247,6 +262,13 @@ func (d *seqDecoder) finish() {
 	br := d.inf.br
 	endBit := br.bitPos
 	endByte := (endBit + 7) / 8
+	// The bytes still in the accumulator are normally still buffered just
+	// before nextSrc; push back a view of the buffer from endByte, which
+	// the next member's adapter adopts.
+	if rest, ok := d.adapter.remainingFrom(endByte); ok {
+		d.pb.unread(rest)
+		return
+	}
 	var tail []byte
 	if avail := (endBit + int64(br.nb)) - endByte*8; avail >= 8 {
 		shift := uint(endByte*8 - endBit)
@@ -257,7 +279,7 @@ func (d *seqDecoder) finish() {
 			tail[i] = byte(v >> (8 * uint(i)))
 		}
 	}
-	rest := d.adapter.remainingFrom(br.nextSrc)
+	rest, _ := d.adapter.remainingFrom(br.nextSrc)
 	if len(rest) > 0 {
 		tail = append(tail, rest...)
 	}
