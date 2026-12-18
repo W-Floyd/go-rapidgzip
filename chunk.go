@@ -28,6 +28,35 @@ type chunk struct {
 	crcReady    bool   // outCRC is valid (no spans)
 	marks       []blockMark
 	err         error
+
+	// WithLiveBlocks: the blocks decoded, their tokens and their dynamic
+	// headers' bits.
+	recs []blockRec
+	toks []Token
+	hdrs []byte
+}
+
+// blockRec is a block decodeSegmentScratch recorded: its fields as Block
+// has them, its tokens toks[tok0:tok1], a dynamic header's bits
+// hdrs[hdr0:] (hdrBits of them), and its plain text from output offset out.
+type blockRec struct {
+	start, end   int64
+	final        bool
+	typ          uint8
+	pad, padBits uint8
+	len          uint16
+	hdrBits      int
+	out          int
+	tok0, tok1   int
+	hdr0         int
+}
+
+var tokPool = sync.Pool{New: func() any { return []Token(nil) }}
+
+func putToks(t []Token) {
+	if cap(t) > 0 {
+		tokPool.Put(t[:0])
+	}
 }
 
 var chunkPool = sync.Pool{New: func() any { return new(chunk) }}
@@ -46,6 +75,9 @@ func (ch *chunk) reset() {
 	ch.outCRC, ch.crcReady = 0, false
 	ch.marks = ch.marks[:0]
 	ch.err = nil
+	ch.recs, ch.hdrs = ch.recs[:0], ch.hdrs[:0]
+	putToks(ch.toks)
+	ch.toks = nil
 }
 
 // releaseChunk returns a chunk to the pool after its output slice ownership
@@ -59,6 +91,9 @@ func releaseChunk(ch *chunk) {
 	ch.spans.release()
 	ch.marks = ch.marks[:0]
 	ch.err = nil
+	ch.recs, ch.hdrs = ch.recs[:0], ch.hdrs[:0]
+	putToks(ch.toks)
+	ch.toks = nil
 	chunkPool.Put(ch)
 }
 
@@ -105,6 +140,7 @@ type decodeScratch struct {
 	inf     *inflater
 
 	unchecked bool // decode with WithUnsafeDecode's loops
+	rec       bool // record blocks and tokens, for WithLiveBlocks
 }
 
 // boundedReaderAt restricts reads to offsets below end.
@@ -163,6 +199,7 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		maxOut = maxChunkOut
 	}
 	bw := &byteWriter{out: getOutBuf(hint)[:0], spans: ch.spans, maxOut: maxOut}
+	rec := sc != nil && sc.rec
 	defer func() {
 		ch.out = bw.out
 		ch.spans = bw.spans
@@ -182,6 +219,10 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 	}
 	inf.reset(br)
 	inf.bw, inf.unchecked = bw, sc != nil && sc.unchecked
+	if rec {
+		inf.rec, inf.toks = true, tokPool.Get().([]Token)[:0]
+		defer func() { ch.toks, inf.toks = inf.toks, nil }()
+	}
 	if err := inf.br.init(startBit); err != nil {
 		ch.err = err
 		ch.out = nil
@@ -191,7 +232,16 @@ func decodeSegmentScratch(ra io.ReaderAt, size, startBit, stopBit int64, targetO
 		if mode != marksNone {
 			marks = append(marks, blockMark{bitPos: inf.br.bitPos, out: len(bw.out)})
 		}
-		if err := inf.nextBlock(); err != nil {
+		var err error
+		if rec {
+			var r blockRec
+			if ch.hdrs, err = inf.nextBlockRec(&r, ch.hdrs); err == nil {
+				ch.recs = append(ch.recs, r)
+			}
+		} else {
+			err = inf.nextBlock()
+		}
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				ch.final = true
 				break

@@ -2,6 +2,7 @@ package gzip
 
 import (
 	"compress/flate"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -318,11 +319,12 @@ func NewBitWriter(dst []byte, lead uint8, leadBits uint) *BitWriter {
 func (w *BitWriter) WriteBits(v uint64, n uint) {
 	w.acc |= (v & (1<<n - 1)) << w.n
 	w.n += n
-	for w.n >= 8 {
-		w.out = append(w.out, byte(w.acc))
-		w.acc >>= 8
-		w.n -= 8
-	}
+	// One store of all eight bytes, then keep the whole ones: n < 64.
+	k := w.n >> 3
+	l := len(w.out)
+	w.out = binary.LittleEndian.AppendUint64(w.out, w.acc)[:l+int(k)]
+	w.acc >>= k * 8
+	w.n &= 7
 }
 
 // Bytes returns the bytes written, the last one zero-padded if partial.

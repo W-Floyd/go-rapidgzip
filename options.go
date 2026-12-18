@@ -47,6 +47,7 @@ type options struct {
 	KeepIndex       bool
 	SparseWindows   bool
 	LiveCheckpoints LiveCheckpoint
+	LiveBlocks      LiveBlock
 	UnsafeDecode    bool
 	// LiveCheckpointWindows fills Checkpoint.Window. Default true.
 	LiveCheckpointWindows bool
@@ -199,6 +200,22 @@ func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindow
 // one that returned the boundary's last byte.
 func WithLiveCheckpoints(fn LiveCheckpoint) Option {
 	return func(o *options) { o.LiveCheckpoints = fn }
+}
+
+// LiveBlock receives a block of the stream with its plain text: see
+// WithLiveBlocks.
+type LiveBlock func(b *Block, plain []byte) error
+
+// WithLiveBlocks calls fn with every block of a raw stream from
+// NewRawReaderAt, in order, as ParseBlocks gives them: header bits, stored
+// fields and tokens, end-of-block last. The workers record them as they
+// decode, so a caller wanting both the plain text and the blocks decodes
+// once. b and plain are valid only during the call, which runs on the
+// consumer goroutine, before Read returns the block's last byte; an error
+// from fn fails the Read. The decode always takes the parallel path, even
+// with one worker. The bits after the final block are not reported.
+func WithLiveBlocks(fn LiveBlock) Option {
+	return func(o *options) { o.LiveBlocks = fn }
 }
 
 // WithUnsafeDecode makes the inner decode loops skip Go's bounds checks,

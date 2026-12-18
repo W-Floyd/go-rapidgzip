@@ -220,6 +220,7 @@ func newParDecoder(ra io.ReaderAt, base, end int64, opts options, ix *Index) (*p
 		autoChunk:    autoChunk,
 	}
 	d.serialScratch.unchecked = opts.UnsafeDecode
+	d.serialScratch.rec = opts.LiveBlocks != nil
 	d.wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go d.worker()
@@ -252,7 +253,7 @@ func parMaxOutAuto(opts options, auto bool) int {
 
 func (d *parDecoder) worker() {
 	defer d.wg.Done()
-	sc := &decodeScratch{unchecked: d.opts.UnsafeDecode}
+	sc := &decodeScratch{unchecked: d.opts.UnsafeDecode, rec: d.opts.LiveBlocks != nil}
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -643,6 +644,12 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if fn := d.opts.LiveBlocks; fn != nil {
+		if err := liveBlocks(ch, d.curBit, out, fn); err != nil {
+			putOutBuf(out)
+			return nil, err
+		}
+	}
 	for _, mk := range ch.marks {
 		pt := d.cp.block(mk.bitPos, d.curUnc+int64(mk.out), func() []byte { return d.windowAt(out, mk.out) })
 		// Only a point at exactly the chunk start has a window whose marker
@@ -848,6 +855,36 @@ func (d *parDecoder) nextChunk() ([]byte, error) {
 			return out, nil
 		}
 	}
+}
+
+// liveBlocks hands fn a resolved chunk's blocks, with their plain text in
+// out. The chunk starts at curBit: if it was decoded from a few bits before,
+// as chunkUsable allows, its first block, stored, is moved there.
+func liveBlocks(ch *chunk, curBit int64, out []byte, fn LiveBlock) error {
+	var hdr [1]byte
+	for k, r := range ch.recs {
+		if k == 0 && r.start < curBit {
+			s := uint8(curBit - r.start)
+			r.start, r.final, r.pad, r.padBits = curBit, false, r.pad>>s, r.padBits-s
+		}
+		end := len(out)
+		if k+1 < len(ch.recs) {
+			end = ch.recs[k+1].out
+		}
+		hdr[0] = r.typ << 1
+		if r.final {
+			hdr[0] |= 1
+		}
+		b := Block{Final: r.final, Type: r.typ, StartBit: r.start, EndBit: r.end, Header: hdr[:], HeaderBits: 3,
+			Pad: r.pad, PadBits: r.padBits, Len: r.len, Tokens: ch.toks[r.tok0:r.tok1]}
+		if r.typ == 2 {
+			b.Header, b.HeaderBits = ch.hdrs[r.hdr0:r.hdr0+(r.hdrBits+7)/8], r.hdrBits
+		}
+		if err := fn(&b, out[r.out:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parallelReader adapts parDecoder to the Reader interface.

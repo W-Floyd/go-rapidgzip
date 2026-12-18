@@ -3,6 +3,7 @@ package gzip
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"time"
@@ -139,6 +140,19 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 	opts := z.opts
 	opts.Multistream = z.multistream
 	size := sizeOfReader(r)
+	if opts.LiveBlocks != nil {
+		ra, ok := r.(io.ReaderAt)
+		if !opts.raw || !ok || size < 0 || opts.Index != nil {
+			return fmt.Errorf("%w: WithLiveBlocks needs NewRawReaderAt and no index", ErrInvalidOptions)
+		}
+		ix := opts.captureIndex(size)
+		p, err := newParallelReader(ra, 0, size, opts, ix)
+		if err != nil {
+			return err
+		}
+		z.use(p, p.hdr, ix)
+		return nil
+	}
 	if opts.Workers != 1 {
 		if ra, ok := r.(io.ReaderAt); ok && size >= 0 {
 			ix := opts.captureIndex(size)

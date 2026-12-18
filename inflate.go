@@ -391,6 +391,33 @@ func (br *bitReader) readBytes(dst []byte) error {
 	return nil
 }
 
+// appendBits appends the source's bits from start to end, LSB-first
+// from bit 0 of a new byte, zero past end: from the buffer if it holds
+// them, else read again.
+func (br *bitReader) appendBits(dst []byte, start, end int64) ([]byte, error) {
+	first, last := start>>3, (end+7)>>3
+	var src []byte
+	if first >= br.bufOff && last+1 <= br.bufOff+int64(br.bufLen) {
+		src = br.buf[first-br.bufOff : last+1-br.bufOff]
+	} else {
+		src = make([]byte, last+1-first) // the byte past last, if any, stays zero
+		if k, err := br.src.ReadAt(src, first); int64(k) < last-first {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return dst, err
+		}
+	}
+	s, n := uint(start&7), int(end-start)
+	for i := 0; i < (n+7)/8; i++ {
+		dst = append(dst, src[i]>>s|src[i+1]<<(8-s))
+	}
+	if r := n & 7; r != 0 {
+		dst[len(dst)-1] &= 1<<r - 1
+	}
+	return dst, nil
+}
+
 func (br *bitReader) alignToByte() {
 	if r := uint(br.bitPos & 7); r != 0 {
 		br.consume(8 - r)
@@ -566,6 +593,11 @@ type inflater struct {
 	// dictionary is bypassed and output is written into bw.out with window
 	// references recorded as spans.
 	bw *byteWriter
+
+	// rec, in byte output mode, appends every token decoded to toks, for
+	// WithLiveBlocks.
+	rec  bool
+	toks []Token
 }
 
 // reset prepares a reused inflater for a new stream read by br. Huffman
@@ -574,7 +606,7 @@ type inflater struct {
 func (f *inflater) reset(br *bitReader) {
 	f.br = br
 	f.final, f.emitted = false, 0
-	f.sink, f.bw, f.pause, f.unchecked = nil, nil, false, false
+	f.sink, f.bw, f.pause, f.unchecked, f.rec = nil, nil, false, false, false
 	f.resume, f.top, f.hd = resumeNone, nil, nil
 	f.copyDist, f.copyLen, f.storedLeft = 0, 0, 0
 }
@@ -656,6 +688,51 @@ func (f *inflater) nextBlock() error {
 	default:
 		return flate.CorruptInputError(f.br.nextSrc)
 	}
+}
+
+// nextBlockRec is nextBlock in byte output mode recording the block: its
+// layout in r, its tokens in f.toks (rec set), and a dynamic header's bits,
+// appended to hdr.
+func (f *inflater) nextBlockRec(r *blockRec, hdr []byte) ([]byte, error) {
+	if f.final {
+		return hdr, io.EOF
+	}
+	r.start = f.br.bitPos
+	r.tok0, r.out = len(f.toks), len(f.bw.out)
+	h, err := f.br.readBits(3)
+	if err != nil {
+		return hdr, err
+	}
+	f.final = h&1 == 1
+	r.final, r.typ = f.final, uint8(h>>1)
+	switch r.typ {
+	case 0:
+		r.padBits = uint8(-f.br.bitPos & 7)
+		pad, err := f.br.readBits(uint(r.padBits))
+		if err != nil {
+			return hdr, err
+		}
+		r.pad = uint8(pad)
+		if err := f.dataBlock(); err != nil {
+			return hdr, err
+		}
+		r.len = uint16(len(f.bw.out) - r.out)
+	case 1:
+		err = f.huffmanBlock(&fixedHuffmanDecoder, nil)
+	case 2:
+		if err := f.readHuffman(); err != nil {
+			return hdr, err
+		}
+		r.hdr0, r.hdrBits = len(hdr), int(f.br.bitPos-r.start)
+		if hdr, err = f.br.appendBits(hdr, r.start, f.br.bitPos); err != nil {
+			return hdr, err
+		}
+		err = f.huffmanBlock(&f.h1, &f.h2)
+	default:
+		err = flate.CorruptInputError(f.br.nextSrc)
+	}
+	r.end, r.tok1 = f.br.bitPos, len(f.toks)
+	return hdr, err
 }
 
 func (f *inflater) readHuffman() error {
@@ -779,6 +856,8 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 		var done bool
 		var err error
 		switch {
+		case f.rec:
+			done, err = f.fastTokens(top, hd)
 		case f.bw != nil && f.unchecked:
 			done, err = f.fastBytesUnsafe(top, hd)
 		case f.bw != nil:
@@ -800,6 +879,9 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 		}
 		switch {
 		case v < 256:
+			if f.rec {
+				f.toks = append(f.toks, Token(v))
+			}
 			if f.bw != nil {
 				f.bw.literal(byte(v))
 				if f.bw.litCount&255 == 0 && f.bw.maxOutReached() {
@@ -815,6 +897,9 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 			}
 			continue
 		case v == 256:
+			if f.rec {
+				f.toks = append(f.toks, EndOfBlock)
+			}
 			return f.flush()
 		case v < lenFlag:
 			return flate.CorruptInputError(f.br.nextSrc)
@@ -835,6 +920,13 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 			return err
 		}
 		dist := dv&0x7fff + int(extra)
+		if f.rec {
+			t := MatchToken(length, dist)
+			if length == 258 && v>>9&7 == 5 {
+				t |= tokLong258
+			}
+			f.toks = append(f.toks, t)
+		}
 		if f.bw != nil {
 			if err := f.bw.copyMatch(dist, length); err != nil {
 				return err
@@ -1118,6 +1210,197 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 	br.nextSrc = br.bufOff + int64(off)
 	br.bitPos = br.nextSrc*8 - int64(nb)
 	bw.out = out
+	if err == errCorrupt {
+		err = flate.CorruptInputError(br.nextSrc)
+	}
+	if err == nil && !done && len(out) > bw.maxOut {
+		err = ErrTooLarge
+	}
+	return done, err
+}
+
+// fastTokens is fastBytes recording each token in f.toks.
+func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
+	br, bw := f.br, f.bw
+	buf := br.buf[:br.bufLen]
+	off := int(br.nextSrc - br.bufOff)
+	if off < 0 {
+		return false, nil
+	}
+	b, nb := br.b, br.nb
+	out := bw.out
+	toks := f.toks
+	// Matches into spans or the window take the byteWriter path; spanEnd is
+	// the end of the last span, behind which sources are plain bytes.
+	spanEnd := 0
+	if n := len(bw.spans.spans); n > 0 {
+		last := bw.spans.spans[n-1]
+		spanEnd = int(last.dst + last.length)
+	}
+	var e uint32
+	pre := false
+	for off+8 <= len(buf) {
+		if cap(out)-len(out) < 2*258 || len(out) > bw.maxOut {
+			bw.out = out
+			if len(out) > bw.maxOut {
+				break
+			}
+			bw.ensureCap(2 * 258)
+			out = bw.out
+		}
+		if !pre {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+		}
+		pre = false
+		if int32(e) < 0 {
+			// Up to five root-table literals (<= 11 bits each) fit the
+			// refill: nb >= 56 here. The loop top leaves room for them.
+			out = append(out, byte(e>>huffmanValueShift))
+			toks = append(toks, Token(byte(e>>huffmanValueShift)))
+			n := uint(e & huffmanCountMask)
+			b >>= n
+			nb -= n
+			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+				out = append(out, byte(e>>huffmanValueShift))
+				toks = append(toks, Token(byte(e>>huffmanValueShift)))
+				n = uint(e & huffmanCountMask)
+				b >>= n
+				nb -= n
+				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+					out = append(out, byte(e>>huffmanValueShift))
+					toks = append(toks, Token(byte(e>>huffmanValueShift)))
+					n = uint(e & huffmanCountMask)
+					b >>= n
+					nb -= n
+					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+						out = append(out, byte(e>>huffmanValueShift))
+						toks = append(toks, Token(byte(e>>huffmanValueShift)))
+						n = uint(e & huffmanCountMask)
+						b >>= n
+						nb -= n
+						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
+							out = append(out, byte(e>>huffmanValueShift))
+							toks = append(toks, Token(byte(e>>huffmanValueShift)))
+							n = uint(e & huffmanCountMask)
+							b >>= n
+							nb -= n
+						}
+					}
+				}
+			}
+			continue
+		}
+		n := uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hl.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hl.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		if n == 0 {
+			err = errCorrupt
+			break
+		}
+		saved := b
+		t := uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		v := e >> huffmanValueShift & valueMask
+		if v < 256 {
+			out = append(out, byte(v))
+			toks = append(toks, Token(v))
+			continue
+		}
+		if v == 256 {
+			done = true
+			toks = append(toks, EndOfBlock)
+			break
+		}
+		if v < lenFlag {
+			err = errCorrupt
+			break
+		}
+		eb := uint(v>>9) & 7
+		length := int(v&511) + int(saved>>n&(1<<eb-1))
+
+		e = hd.chunks[b&(huffmanNumChunks-1)]
+		n = uint(e & huffmanCountMask)
+		if n > huffmanChunkBits {
+			e = hd.links[e>>huffmanValueShift][(b>>huffmanChunkBits)&uint64(hd.linkMask)]
+			n = uint(e & huffmanCountMask)
+		}
+		dv := e >> huffmanValueShift & valueMask
+		if n == 0 || dv&0x7fff == 0 {
+			err = errCorrupt
+			break
+		}
+		saved = b
+		t = uint(e >> totalShift)
+		b >>= t
+		nb -= t
+		eb = uint(dv >> 15)
+		dist := int(dv&0x7fff) + int(saved>>n&(1<<eb-1))
+		tk := MatchToken(length, dist)
+		if length == 258 && v>>9&7 == 5 {
+			tk |= tokLong258
+		}
+		toks = append(toks, tk)
+
+		pos := len(out)
+		src := pos - dist
+		if src < spanEnd || src < 0 {
+			bw.out = out
+			if err = bw.copyMatch(dist, length); err != nil {
+				break
+			}
+			out = bw.out
+			if n := len(bw.spans.spans); n > 0 {
+				last := bw.spans.spans[n-1]
+				spanEnd = int(last.dst + last.length)
+			}
+			continue
+		}
+		if off+8 <= len(buf) {
+			b |= load64(buf, off) << nb
+			take := (63 - nb) >> 3
+			off += int(take)
+			nb += take * 8
+			e = hl.chunks[b&(huffmanNumChunks-1)]
+			pre = true
+		}
+		// The loop top leaves 2*258 bytes of capacity, so word copies may
+		// spill past the match into unused capacity. This is
+		// lzCopy inlined by hand: the call costs ~10% on text.
+		o := out[:pos+fastDictSlack]
+		out = out[:pos+length]
+		switch {
+		case dist >= 8:
+			// Most matches are short: three words unconditionally.
+			store64(o, pos, load64(o, src))
+			store64(o, pos+8, load64(o, src+8))
+			store64(o, pos+16, load64(o, src+16))
+			for i := 24; i < length; i += 8 {
+				store64(o, pos+i, load64(o, src+i))
+			}
+		case dist == 1:
+			w := uint64(o[src]) * 0x0101010101010101
+			for i := 0; i < length; i += 8 {
+				store64(o, pos+i, w)
+			}
+		default:
+			for filled := copy(out[pos:], out[src:pos]); filled < length; {
+				filled += copy(out[pos+filled:], out[pos:pos+filled])
+			}
+		}
+	}
+	br.b = b & (1<<nb - 1)
+	br.nb = nb
+	br.nextSrc = br.bufOff + int64(off)
+	br.bitPos = br.nextSrc*8 - int64(nb)
+	bw.out = out
+	f.toks = toks
 	if err == errCorrupt {
 		err = flate.CorruptInputError(br.nextSrc)
 	}

@@ -76,7 +76,52 @@ func checkStream(t *testing.T, name string, comp, want []byte) int64 {
 	if !bytes.Equal(res.plain, want) {
 		t.Fatalf("%s: plain %d bytes want %d, first diff at %d", name, len(res.plain), len(want), firstDiff(res.plain, want))
 	}
+	checkLiveBlocks(t, name, comp, res)
 	return (res.end + int64(res.tbn)) >> 3
+}
+
+// checkLiveBlocks requires WithLiveBlocks to report the blocks ParseBlocks
+// gave, with their plain text, whatever the workers and chunk size.
+func checkLiveBlocks(t *testing.T, name string, comp []byte, want parseResult) {
+	t.Helper()
+	for _, c := range []struct{ workers, chunk int }{{1, 0}, {3, 16 << 10}, {8, 64 << 10}} {
+		var got []parsedBlock
+		z, err := NewRawReaderAt(bytes.NewReader(comp), int64(len(comp)), WithWorkers(c.workers), WithChunkSize(c.chunk),
+			WithLiveBlocks(func(b *Block, plain []byte) error {
+				pb := parsedBlock{Block: *b, plain: slices.Clone(plain)}
+				pb.Header, pb.Tokens = slices.Clone(b.Header), slices.Clone(b.Tokens)
+				got = append(got, pb)
+				return nil
+			}))
+		if err != nil {
+			t.Fatalf("%s %+v: %v", name, c, err)
+		}
+		plain, err := io.ReadAll(z)
+		z.Close()
+		if err != nil {
+			t.Fatalf("%s %+v: %v", name, c, err)
+		}
+		if !bytes.Equal(plain, want.plain) {
+			t.Fatalf("%s %+v: plain differs at %d", name, c, firstDiff(plain, want.plain))
+		}
+		if len(got) != len(want.blocks) {
+			t.Fatalf("%s %+v: %d blocks, want %d", name, c, len(got), len(want.blocks))
+		}
+		for k := range got {
+			g, w := got[k], want.blocks[k]
+			if len(w.Tokens) == 0 {
+				w.Tokens = nil
+			}
+			if len(g.Tokens) == 0 {
+				g.Tokens = nil
+			}
+			if g.Final != w.Final || g.Type != w.Type || g.StartBit != w.StartBit || g.EndBit != w.EndBit ||
+				!bytes.Equal(g.Header, w.Header) || g.HeaderBits != w.HeaderBits || g.Pad != w.Pad || g.PadBits != w.PadBits ||
+				g.Len != w.Len || !slices.Equal(g.Tokens, w.Tokens) || !bytes.Equal(g.plain, w.plain) {
+				t.Fatalf("%s %+v: block %d at %d differs: %v %v %d-%d %d-%d hdr %d/%d pad %d/%d len %d/%d toks %d/%d plain %d/%d", name, c, k, w.StartBit, g.Final, g.Type, g.StartBit, g.EndBit, w.StartBit, w.EndBit, g.HeaderBits, w.HeaderBits, g.PadBits, w.PadBits, g.Len, w.Len, len(g.Tokens), len(w.Tokens), len(g.plain), len(w.plain))
+			}
+		}
+	}
 }
 
 // gzipMembers splits gzip members into their raw deflate streams, using
