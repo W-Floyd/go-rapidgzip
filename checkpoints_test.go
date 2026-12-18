@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/rand/v2"
 	"sync"
@@ -399,6 +400,85 @@ func TestDifferentialRawDeflate(t *testing.T) {
 				t.Fatalf("%s/%s live ReadAll: %v", inName, lvl.name, err)
 			}
 			r.Close()
+		}
+	}
+}
+
+// TestIndexedDecoderFinalBlock reads streams whose final block one inflater
+// step decodes whole, on the one-worker indexed path (live checkpoints or
+// KeepIndex over a ReaderAt): a pump that both decoded the last bytes and
+// finished the stream once dropped them.
+func TestIndexedDecoderFinalBlock(t *testing.T) {
+	payload := makePayload(811, 200<<10)
+	for _, tail := range []int{1, 100, 15046, 40 << 10} {
+		// Stored blocks, then a final fixed block holding the tail, so the
+		// final block carries data (compress/flate ends with an empty one).
+		var bs []block
+		head := payload[:len(payload)-tail]
+		for len(head) > 0 {
+			n := min(len(head), 60000)
+			bs = append(bs, block{kind: 0, stored: head[:n]})
+			head = head[n:]
+		}
+		var toks []tok
+		for _, c := range payload[len(payload)-tail:] {
+			toks = append(toks, lit(c))
+		}
+		bs = append(bs, block{kind: 1, toks: toks})
+		rawComp, want := craft(t, bs)
+		if !bytes.Equal(want, payload) {
+			t.Fatal("crafted stream's plain text differs")
+		}
+		var gz bytes.Buffer
+		gz.Write([]byte{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255})
+		gz.Write(rawComp)
+		gz.Write(binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(payload)), uint32(len(payload))))
+		raw := bytes.NewBuffer(rawComp)
+		for _, format := range []string{"raw", "gzip"} {
+			for _, opt := range []string{"live", "keepindex"} {
+				for _, readBuffer := range []bool{false, true} {
+					name := fmt.Sprintf("tail=%d %s %s readBuffer=%v", tail, format, opt, readBuffer)
+					opts := []Option{WithWorkers(1)}
+					if opt == "live" {
+						opts = append(opts, WithLiveCheckpoints(func(Checkpoint) {}))
+					} else {
+						opts = append(opts, WithKeepIndex(true))
+					}
+					var r *Reader
+					var err error
+					if format == "raw" {
+						r, err = NewRawReaderAt(bytes.NewReader(raw.Bytes()), int64(raw.Len()), opts...)
+					} else {
+						r, err = NewReaderAt(bytes.NewReader(gz.Bytes()), int64(gz.Len()), opts...)
+					}
+					if err != nil {
+						t.Fatalf("%s: %v", name, err)
+					}
+					var got []byte
+					buf := make([]byte, 7000)
+					for {
+						var b []byte
+						if readBuffer {
+							b, err = r.ReadBuffer()
+						} else {
+							var n int
+							n, err = r.Read(buf)
+							b = buf[:n]
+						}
+						got = append(got, b...)
+						if err == io.EOF {
+							break
+						}
+						if err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+					}
+					r.Close()
+					if !bytes.Equal(got, payload) {
+						t.Fatalf("%s: read %d bytes, want %d", name, len(got), len(payload))
+					}
+				}
+			}
 		}
 	}
 }

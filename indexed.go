@@ -278,7 +278,7 @@ func (d *indexedDecoder) pump() error {
 		err := d.inf.nextBlock()
 		if errors.Is(err, io.EOF) {
 			d.finished = true
-			return io.EOF
+			break
 		}
 		if err != nil {
 			d.err = err
@@ -289,10 +289,12 @@ func (d *indexedDecoder) pump() error {
 				d.err = err
 				return err
 			}
-			if d.finished {
-				return io.EOF
-			}
 		}
+	}
+	// The call that finishes the stream can also have decoded its last
+	// bytes: EOF only once they are taken.
+	if d.err == nil && d.finished && len(d.pending) == 0 {
+		return io.EOF
 	}
 	if d.err != nil {
 		return d.err
@@ -372,12 +374,6 @@ func (d *indexedDecoder) Read(p []byte) (int, error) {
 				break
 			}
 			if err := d.pump(); err != nil {
-				if err == io.EOF {
-					if len(d.pending) > 0 {
-						break
-					}
-					return 0, io.EOF
-				}
 				return 0, err
 			}
 			if len(d.pending) == 0 {
