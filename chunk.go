@@ -54,7 +54,7 @@ type blockRec struct {
 var tokPool = sync.Pool{New: func() any { return []Token(nil) }}
 
 func putToks(t []Token) {
-	if cap(t) > 0 {
+	if cap(t) > 0 && cap(t) <= 1<<20 { // a pathological chunk's need not stay
 		tokPool.Put(t[:0])
 	}
 }

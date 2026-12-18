@@ -595,9 +595,22 @@ type inflater struct {
 	bw *byteWriter
 
 	// rec, in byte output mode, appends every token decoded to toks, for
-	// WithLiveBlocks.
-	rec  bool
-	toks []Token
+	// WithLiveBlocks; a run of literals is one tokLitRun, counted in litRun
+	// until a match or end-of-block ends it.
+	rec    bool
+	toks   []Token
+	litRun int
+}
+
+// tokLitRun marks, in recorded tokens, a run of literals, their count in the
+// low bits: the bytes are the output's, and a token per literal would
+// cost 4 bytes per byte of literal-heavy text.
+const tokLitRun Token = 1 << 29
+
+func (f *inflater) flushLitRun() {
+	if f.litRun > 0 {
+		f.toks, f.litRun = append(f.toks, tokLitRun|Token(f.litRun)), 0
+	}
 }
 
 // reset prepares a reused inflater for a new stream read by br. Huffman
@@ -606,7 +619,7 @@ type inflater struct {
 func (f *inflater) reset(br *bitReader) {
 	f.br = br
 	f.final, f.emitted = false, 0
-	f.sink, f.bw, f.pause, f.unchecked, f.rec = nil, nil, false, false, false
+	f.sink, f.bw, f.pause, f.unchecked, f.rec, f.litRun = nil, nil, false, false, false, 0
 	f.resume, f.top, f.hd = resumeNone, nil, nil
 	f.copyDist, f.copyLen, f.storedLeft = 0, 0, 0
 }
@@ -880,7 +893,7 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 		switch {
 		case v < 256:
 			if f.rec {
-				f.toks = append(f.toks, Token(v))
+				f.litRun++
 			}
 			if f.bw != nil {
 				f.bw.literal(byte(v))
@@ -898,6 +911,7 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 			continue
 		case v == 256:
 			if f.rec {
+				f.flushLitRun()
 				f.toks = append(f.toks, EndOfBlock)
 			}
 			return f.flush()
@@ -925,6 +939,7 @@ func (f *inflater) huffmanLoop(top, hd *huffmanDecoder) error {
 			if length == 258 && v>>9&7 == 5 {
 				t |= tokLong258
 			}
+			f.flushLitRun()
 			f.toks = append(f.toks, t)
 		}
 		if f.bw != nil {
@@ -1219,7 +1234,8 @@ func (f *inflater) fastBytes(hl, hd *huffmanDecoder) (done bool, err error) {
 	return done, err
 }
 
-// fastTokens is fastBytes recording each token in f.toks.
+// fastTokens is fastBytes recording each token in f.toks, a run of
+// literals as one tokLitRun.
 func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 	br, bw := f.br, f.bw
 	buf := br.buf[:br.bufLen]
@@ -1229,7 +1245,7 @@ func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 	}
 	b, nb := br.b, br.nb
 	out := bw.out
-	toks := f.toks
+	toks, run := f.toks, f.litRun
 	// Matches into spans or the window take the byteWriter path; spanEnd is
 	// the end of the last span, behind which sources are plain bytes.
 	spanEnd := 0
@@ -1260,31 +1276,31 @@ func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 			// Up to five root-table literals (<= 11 bits each) fit the
 			// refill: nb >= 56 here. The loop top leaves room for them.
 			out = append(out, byte(e>>huffmanValueShift))
-			toks = append(toks, Token(byte(e>>huffmanValueShift)))
+			run++
 			n := uint(e & huffmanCountMask)
 			b >>= n
 			nb -= n
 			if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
 				out = append(out, byte(e>>huffmanValueShift))
-				toks = append(toks, Token(byte(e>>huffmanValueShift)))
+				run++
 				n = uint(e & huffmanCountMask)
 				b >>= n
 				nb -= n
 				if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
 					out = append(out, byte(e>>huffmanValueShift))
-					toks = append(toks, Token(byte(e>>huffmanValueShift)))
+					run++
 					n = uint(e & huffmanCountMask)
 					b >>= n
 					nb -= n
 					if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
 						out = append(out, byte(e>>huffmanValueShift))
-						toks = append(toks, Token(byte(e>>huffmanValueShift)))
+						run++
 						n = uint(e & huffmanCountMask)
 						b >>= n
 						nb -= n
 						if e = hl.chunks[b&(huffmanNumChunks-1)]; int32(e) < 0 {
 							out = append(out, byte(e>>huffmanValueShift))
-							toks = append(toks, Token(byte(e>>huffmanValueShift)))
+							run++
 							n = uint(e & huffmanCountMask)
 							b >>= n
 							nb -= n
@@ -1310,11 +1326,14 @@ func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 		v := e >> huffmanValueShift & valueMask
 		if v < 256 {
 			out = append(out, byte(v))
-			toks = append(toks, Token(v))
+			run++
 			continue
 		}
 		if v == 256 {
 			done = true
+			if run > 0 {
+				toks, run = append(toks, tokLitRun|Token(run)), 0
+			}
 			toks = append(toks, EndOfBlock)
 			break
 		}
@@ -1345,6 +1364,9 @@ func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 		tk := MatchToken(length, dist)
 		if length == 258 && v>>9&7 == 5 {
 			tk |= tokLong258
+		}
+		if run > 0 {
+			toks, run = append(toks, tokLitRun|Token(run)), 0
 		}
 		toks = append(toks, tk)
 
@@ -1400,7 +1422,7 @@ func (f *inflater) fastTokens(hl, hd *huffmanDecoder) (done bool, err error) {
 	br.nextSrc = br.bufOff + int64(off)
 	br.bitPos = br.nextSrc*8 - int64(nb)
 	bw.out = out
-	f.toks = toks
+	f.toks, f.litRun = toks, run
 	if err == errCorrupt {
 		err = flate.CorruptInputError(br.nextSrc)
 	}

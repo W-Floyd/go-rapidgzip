@@ -62,6 +62,7 @@ type parDecoder struct {
 	chCh          chan *parTask
 	closed        bool
 	serialScratch decodeScratch
+	liveToks      []Token // liveBlocks' expansion buffer
 
 	finished     bool
 	endBit       int64 // set when finished: just past the stream's data
@@ -645,7 +646,8 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 		}
 	}
 	if fn := d.opts.LiveBlocks; fn != nil {
-		if err := liveBlocks(ch, d.curBit, out, fn); err != nil {
+		var err error
+		if d.liveToks, err = liveBlocks(ch, d.curBit, out, fn, d.liveToks); err != nil {
 			putOutBuf(out)
 			return nil, err
 		}
@@ -858,9 +860,10 @@ func (d *parDecoder) nextChunk() ([]byte, error) {
 }
 
 // liveBlocks hands fn a resolved chunk's blocks, with their plain text in
-// out. The chunk starts at curBit: if it was decoded from a few bits before,
-// as chunkUsable allows, its first block, stored, is moved there.
-func liveBlocks(ch *chunk, curBit int64, out []byte, fn LiveBlock) error {
+// out, expanding their tokens into toks, which it returns for reuse. The
+// chunk starts at curBit: if it was decoded from a few bits before, as
+// chunkUsable allows, its first block, stored, is moved there.
+func liveBlocks(ch *chunk, curBit int64, out []byte, fn LiveBlock, toks []Token) ([]Token, error) {
 	var hdr [1]byte
 	for k, r := range ch.recs {
 		if k == 0 && r.start < curBit {
@@ -875,16 +878,37 @@ func liveBlocks(ch *chunk, curBit int64, out []byte, fn LiveBlock) error {
 		if r.final {
 			hdr[0] |= 1
 		}
+		plain := out[r.out:end]
+		toks = toks[:0]
+		pos := 0
+		for _, t := range ch.toks[r.tok0:r.tok1] {
+			if t&tokLitRun == 0 || t == EndOfBlock {
+				toks = append(toks, t)
+				if t.IsMatch() {
+					l, _ := t.Match()
+					pos += l
+				}
+				continue
+			}
+			n := int(t &^ tokLitRun)
+			if pos+n > len(plain) {
+				return toks, fmt.Errorf("%w: literals past a block's output", ErrCorrupt)
+			}
+			for _, c := range plain[pos : pos+n] {
+				toks = append(toks, Token(c))
+			}
+			pos += n
+		}
 		b := Block{Final: r.final, Type: r.typ, StartBit: r.start, EndBit: r.end, Header: hdr[:], HeaderBits: 3,
-			Pad: r.pad, PadBits: r.padBits, Len: r.len, Tokens: ch.toks[r.tok0:r.tok1]}
+			Pad: r.pad, PadBits: r.padBits, Len: r.len, Tokens: toks}
 		if r.typ == 2 {
 			b.Header, b.HeaderBits = ch.hdrs[r.hdr0:r.hdr0+(r.hdrBits+7)/8], r.hdrBits
 		}
-		if err := fn(&b, out[r.out:end]); err != nil {
-			return err
+		if err := fn(&b, plain); err != nil {
+			return toks, err
 		}
 	}
-	return nil
+	return toks, nil
 }
 
 // parallelReader adapts parDecoder to the Reader interface.
