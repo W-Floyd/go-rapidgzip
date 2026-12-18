@@ -37,7 +37,7 @@ _, err = io.Copy(os.Stdout, r)
 | `WithMultistream(v)` | `true` | Decode concatenated gzip members. |
 | `WithKeepIndex(v)` | `false` | Record confirmed checkpoints; export via `Reader.Index()`. |
 | `WithIndex(ix)` | `nil` | Attach a preloaded index for random access. |
-| `WithSparseWindows(v)` | `false` | Store index windows compressed/sparse instead of dense (not readable by `indexed_gzip`). |
+| `WithSparseWindows(v)` | `false` | Store each index window as only the bytes a decode from its point reads, when smaller (not readable by `indexed_gzip`). Deterministic; capture while reading needs an `io.ReaderAt` source. |
 | `WithLiveCheckpoints(fn)` | `nil` | Call `fn(Checkpoint)` at each confirmed deflate block boundary. |
 | `WithLiveCheckpointWindows(v)` | `true` | Fill `Checkpoint.Window`; turn off to skip the up-to-32 KiB copy per checkpoint. |
 | `WithUnsafeDecode(v)` | `false` | Skip bounds checks in the inner decode loops (~5-10% faster single-threaded). Not about trusting input: the loops stay in range for any input; this drops the runtime's guard against a decoder bug. |
@@ -137,6 +137,18 @@ ix, _ := gzip.ReadIndexFile("big.log.gz.gzidx")
 b, _ := ix.Bytes()               // serialize
 _ = ix.Validate(compSize, uncSize)
 ```
+
+An index too large to hold opens in place: header and points at once, each
+window when asked. `Slice` gives a `Reader` just the points around a read:
+
+```go
+lz, _ := gzip.OpenIndex(idxFile, idxSize)
+sub, _ := lz.Slice(i, i+1)       // points i and i+1, with windows
+z, _ := gzip.NewReaderAt(f, size, gzip.WithIndex(sub))
+```
+
+Index bytes are deterministic: the same stream gives the same index whatever
+the worker count, chunking or decode path.
 
 ## Semantics and caveats
 

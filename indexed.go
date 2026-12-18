@@ -441,6 +441,11 @@ func scanGzip(ra io.ReaderAt, size int64, opts options) (*Index, error) {
 		}
 	}
 	ix.UncompressedSize = d.decodedPos
+	if ix.SparseWindows {
+		if err := ix.fillUsage(ra, size); err != nil {
+			return nil, err
+		}
+	}
 	return ix, nil
 }
 
@@ -581,6 +586,11 @@ func (z *Reader) SetIndex(ix *Index) error {
 func (z *Reader) Index() (*Index, error) {
 	if z.index == nil {
 		return nil, ErrNoIndex
+	}
+	if z.index.SparseWindows && z.usageRA != nil {
+		if err := z.index.fillUsage(z.usageRA, z.usageSize); err != nil {
+			return nil, err
+		}
 	}
 	return z.index.Clone(), nil
 }

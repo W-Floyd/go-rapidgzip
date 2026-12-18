@@ -88,6 +88,11 @@ type Reader struct {
 	raSize int64
 	index  *Index
 	cache  *chunkCache
+
+	// The compressed stream a captured sparse index computes its window usage
+	// from (Index), on every path that reads one.
+	usageRA   io.ReaderAt
+	usageSize int64
 }
 
 // NewReader creates a new Reader reading the given reader.
@@ -140,6 +145,14 @@ func (z *Reader) open(r io.Reader, reuse *seqReader) error {
 	opts := z.opts
 	opts.Multistream = z.multistream
 	size := sizeOfReader(r)
+	z.usageRA = nil
+	if opts.KeepIndex && opts.SparseWindows {
+		ra, ok := r.(io.ReaderAt)
+		if !ok || size < 0 {
+			return fmt.Errorf("%w: WithSparseWindows with WithKeepIndex needs an io.ReaderAt of known size: window usage is computed from the compressed stream", ErrInvalidOptions)
+		}
+		z.usageRA, z.usageSize = ra, size
+	}
 	if opts.LiveBlocks != nil {
 		ra, ok := r.(io.ReaderAt)
 		if !opts.raw || !ok || size < 0 || opts.Index != nil {

@@ -141,13 +141,22 @@ func (ix *Index) WriteTo(w io.Writer) (int64, error) {
 			continue
 		}
 		if ix.SparseWindows {
+			// Sparse when smaller, else raw: never an encoder's output, which a
+			// Go release may change. A raw window that would read back as an
+			// encoded one goes sparse, with every index.
 			dense := denseWindow(p.Window, ix.WindowSize)
-			enc := compressWindow(dense)
-			if len(p.UsedWindow) > 0 {
-				sp := sparseWindowFromUsed(dense, p.UsedWindow)
-				if len(sp) < len(enc) {
-					enc = sp
+			enc, raw := dense, true
+			if p.UsedWindow != nil {
+				if sp := sparseWindowFromUsed(dense, p.UsedWindow); len(sp) < len(enc) {
+					enc, raw = sp, false
 				}
+			}
+			if raw && encodedMagic(enc) {
+				all := make([]uint16, len(dense))
+				for i := range all {
+					all[i] = uint16(i)
+				}
+				enc = sparseWindowFromUsed(dense, all)
 			}
 			var lb [4]byte
 			le.PutUint32(lb[:], uint32(len(enc)))
@@ -223,61 +232,17 @@ func ReadIndex(r io.Reader) (*Index, error) {
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 	}
-	if string(hdr[0:5]) != gzidxMagic {
-		return nil, fmt.Errorf("%w: bad magic", ErrIndexCorrupt)
+	ix, npoints, pointSize, err := parseIndexHeader(hdr)
+	if err != nil {
+		return nil, err
 	}
-	version := hdr[5]
-	if version > gzidxVersion {
-		return nil, fmt.Errorf("%w: %d", ErrUnsupportedIndexVersion, version)
-	}
-	flags := hdr[6]
-	if flags&^gzidxFlagSparseWindows != 0 {
-		return nil, fmt.Errorf("%w: unsupported flags 0x%x", ErrIndexCorrupt, flags)
-	}
-	ix := &Index{
-		CompressedSize:   int64(le.Uint64(hdr[7:15])),
-		UncompressedSize: int64(le.Uint64(hdr[15:23])),
-		Spacing:          int(le.Uint32(hdr[23:27])),
-		WindowSize:       int(le.Uint32(hdr[27:31])),
-		SparseWindows:    flags&gzidxFlagSparseWindows != 0,
-	}
-	npoints := le.Uint32(hdr[31:35])
-	if npoints > maxIndexPoints {
-		return nil, fmt.Errorf("%w: too many points %d", ErrIndexCorrupt, npoints)
-	}
-	if ix.WindowSize < minWindowSize || ix.Spacing < ix.WindowSize {
-		return nil, fmt.Errorf("%w: invalid spacing/window %d/%d", ErrIndexCorrupt, ix.Spacing, ix.WindowSize)
-	}
-	// Reject implausible counts up-front when reading from a sizeable stream
-	// is not possible; we still rely on ReadFull below for truncation.
-	pointSize := gzidxPointSizeV0
-	if version >= 1 {
-		pointSize = gzidxPointSizeV1
-	}
-	pt := make([]byte, int(npoints)*pointSize)
+	pt := make([]byte, npoints*pointSize)
 	if _, err := io.ReadFull(r, pt); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 	}
-	ix.Points = make([]Point, npoints)
-	hasWindow := make([]bool, npoints)
-	for i := 0; i < int(npoints); i++ {
-		off := i * pointSize
-		p := &ix.Points[i]
-		p.CmpOffset = int64(le.Uint64(pt[off : off+8]))
-		p.UncmpOffset = int64(le.Uint64(pt[off+8 : off+16]))
-		p.Bits = pt[off+16]
-		if p.Bits > 7 {
-			return nil, fmt.Errorf("%w: point %d bits %d", ErrIndexCorrupt, i, p.Bits)
-		}
-		if version >= 1 {
-			f := pt[off+17]
-			if f > 1 {
-				return nil, fmt.Errorf("%w: point %d data flag %d", ErrIndexCorrupt, i, f)
-			}
-			hasWindow[i] = f == 1
-		} else {
-			hasWindow[i] = i != 0
-		}
+	hasWindow, err := parseIndexPoints(ix, pt, npoints, pointSize)
+	if err != nil {
+		return nil, err
 	}
 	for i := range ix.Points {
 		if !hasWindow[i] {
@@ -289,36 +254,25 @@ func ReadIndex(r io.Reader) (*Index, error) {
 				return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 			}
 			n := int(le.Uint32(lb[:]))
-			if n < 0 || n > ix.WindowSize+16 {
+			if n < 0 || n > max(ix.WindowSize+16, sparseHeaderSize+3*ix.WindowSize) {
 				return nil, fmt.Errorf("%w: invalid encoded window length %d", ErrIndexCorrupt, n)
 			}
 			enc := make([]byte, n)
 			if _, err := io.ReadFull(r, enc); err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 			}
-			dec, derr := decompressWindow(enc, ix.WindowSize)
-			if derr != nil {
+			var derr error
+			if ix.Points[i].Window, ix.Points[i].UsedWindow, derr = decodeStoredWindow(enc, ix.WindowSize); derr != nil {
 				return nil, derr
 			}
-			if len(dec) < ix.WindowSize {
-				dec = denseWindow(dec, ix.WindowSize)
-			}
-			ix.Points[i].Window = dec
 			continue
 		}
+		// Dense windows are raw plain text, whatever their first bytes look like.
 		w := make([]byte, ix.WindowSize)
 		if _, err := io.ReadFull(r, w); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrIndexCorrupt, err)
 		}
-		if len(w) >= 4 && (string(w[:4]) == windowMagicDeflate || string(w[:4]) == windowMagicSparse) {
-			dec, derr := decompressWindow(w, ix.WindowSize)
-			if derr != nil {
-				return nil, derr
-			}
-			ix.Points[i].Window = dec
-		} else {
-			ix.Points[i].Window = w
-		}
+		ix.Points[i].Window = w
 	}
 	if err := ix.Validate(0, 0); err != nil {
 		return nil, err
@@ -342,3 +296,65 @@ func ReadIndexFile(path string) (*Index, error) {
 }
 
 var _ = binary.LittleEndian
+
+// parseIndexHeader reads a GZIDX header: the index without points, their count, and the
+// size of each in the point table that follows.
+func parseIndexHeader(hdr [gzidxHeaderSize]byte) (*Index, int, int, error) {
+	if string(hdr[0:5]) != gzidxMagic {
+		return nil, 0, 0, fmt.Errorf("%w: bad magic", ErrIndexCorrupt)
+	}
+	version := hdr[5]
+	if version > gzidxVersion {
+		return nil, 0, 0, fmt.Errorf("%w: %d", ErrUnsupportedIndexVersion, version)
+	}
+	flags := hdr[6]
+	if flags&^gzidxFlagSparseWindows != 0 {
+		return nil, 0, 0, fmt.Errorf("%w: unsupported flags 0x%x", ErrIndexCorrupt, flags)
+	}
+	ix := &Index{
+		CompressedSize:   int64(le.Uint64(hdr[7:15])),
+		UncompressedSize: int64(le.Uint64(hdr[15:23])),
+		Spacing:          int(le.Uint32(hdr[23:27])),
+		WindowSize:       int(le.Uint32(hdr[27:31])),
+		SparseWindows:    flags&gzidxFlagSparseWindows != 0,
+	}
+	npoints := le.Uint32(hdr[31:35])
+	if npoints > maxIndexPoints {
+		return nil, 0, 0, fmt.Errorf("%w: too many points %d", ErrIndexCorrupt, npoints)
+	}
+	if ix.WindowSize < minWindowSize || ix.Spacing < ix.WindowSize {
+		return nil, 0, 0, fmt.Errorf("%w: invalid spacing/window %d/%d", ErrIndexCorrupt, ix.Spacing, ix.WindowSize)
+	}
+	pointSize := gzidxPointSizeV0
+	if version >= 1 {
+		pointSize = gzidxPointSizeV1
+	}
+	return ix, int(npoints), pointSize, nil
+}
+
+// parseIndexPoints fills ix.Points from the point table pt, windows nil, and reports
+// which have a window stored.
+func parseIndexPoints(ix *Index, pt []byte, npoints, pointSize int) ([]bool, error) {
+	ix.Points = make([]Point, npoints)
+	hasWindow := make([]bool, npoints)
+	for i := 0; i < npoints; i++ {
+		off := i * pointSize
+		p := &ix.Points[i]
+		p.CmpOffset = int64(le.Uint64(pt[off : off+8]))
+		p.UncmpOffset = int64(le.Uint64(pt[off+8 : off+16]))
+		p.Bits = pt[off+16]
+		if p.Bits > 7 {
+			return nil, fmt.Errorf("%w: point %d bits %d", ErrIndexCorrupt, i, p.Bits)
+		}
+		if pointSize == gzidxPointSizeV1 {
+			f := pt[off+17]
+			if f > 1 {
+				return nil, fmt.Errorf("%w: point %d data flag %d", ErrIndexCorrupt, i, f)
+			}
+			hasWindow[i] = f == 1
+		} else {
+			hasWindow[i] = i != 0
+		}
+	}
+	return hasWindow, nil
+}

@@ -132,6 +132,75 @@ func decompressWindow(b []byte, windowSize int) ([]byte, error) {
 	return b, nil
 }
 
+// fillUsage computes UsedWindow for every point with a window and none yet:
+// the window bytes the matches in the first maxMatchOffset bytes decoded from
+// the point reach back to, found by decoding from it with no window. It
+// depends on the stream alone, never on how a decode split it, so sparse
+// windows are deterministic.
+func (ix *Index) fillUsage(ra io.ReaderAt, size int64) error {
+	shift := ix.WindowSize - maxMatchOffset
+	for i := range ix.Points {
+		p := &ix.Points[i]
+		if p.Window == nil || p.UsedWindow != nil {
+			continue
+		}
+		ch := decodeSegmentScratch(ra, size, pointBitPos(p), 0, maxMatchOffset, 0, marksNone, nil)
+		used, err := ch.spans.usedWindowIndices(), ch.err
+		releaseChunk(ch)
+		if err != nil {
+			return fmt.Errorf("window usage at point %d: %w", i, err)
+		}
+		u := make([]uint16, len(used))
+		for j, w := range used {
+			u[j] = uint16(int(w) + shift)
+		}
+		p.UsedWindow = u
+	}
+	return nil
+}
+
+const sparseHeaderSize = 10 // "GWS1", uint16 window size, uint32 count
+
+// sparseUsed returns the indices a well-formed sparse window lists, or nil
+// for another encoding.
+func sparseUsed(b []byte) []uint16 {
+	if len(b) < sparseHeaderSize || string(b[:4]) != windowMagicSparse {
+		return nil
+	}
+	count := int(binary.LittleEndian.Uint32(b[6:10]))
+	used := make([]uint16, 0, count)
+	for p := b[sparseHeaderSize:]; len(p) >= 3 && len(used) < count; p = p[3:] {
+		used = append(used, binary.LittleEndian.Uint16(p[0:2]))
+	}
+	return used
+}
+
+// decodeStoredWindow decodes a sparse index's stored window to a dense one,
+// with the indices it lists if sparse: kept, so that writing the index again
+// gives the same bytes.
+func decodeStoredWindow(enc []byte, windowSize int) ([]byte, []uint16, error) {
+	dec, err := decompressWindow(enc, windowSize)
+	if err != nil {
+		return nil, nil, err
+	}
+	shift := 0
+	if len(dec) < windowSize {
+		shift = windowSize - len(dec)
+		dec = denseWindow(dec, windowSize)
+	}
+	used := sparseUsed(enc)
+	for j := range used {
+		used[j] += uint16(shift)
+	}
+	return dec, used, nil
+}
+
+// encodedMagic reports whether a dense window would read back as an encoded
+// one in a sparse index.
+func encodedMagic(w []byte) bool {
+	return len(w) >= 4 && (string(w[:4]) == windowMagicDeflate || string(w[:4]) == windowMagicSparse)
+}
+
 // WindowAt returns the dense window for point i, decoding compressed storage
 // if needed. It returns nil for a windowless point.
 func (ix *Index) WindowAt(i int) ([]byte, error) {
@@ -142,8 +211,6 @@ func (ix *Index) WindowAt(i int) ([]byte, error) {
 	if p.Window == nil {
 		return nil, nil
 	}
-	if len(p.Window) >= 4 && (string(p.Window[:4]) == windowMagicDeflate || string(p.Window[:4]) == windowMagicSparse) {
-		return decompressWindow(p.Window, ix.WindowSize)
-	}
+	// Windows in memory are plain text: ReadIndex decodes encoded ones.
 	return denseWindow(p.Window, ix.WindowSize), nil
 }

@@ -2,7 +2,9 @@ package gzip
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"math/rand"
 	"testing"
 )
 
@@ -155,8 +157,20 @@ func TestSparseWindowIndexRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(dw, sw) {
-			t.Fatalf("point %d window mismatch", i)
+		// A sparse window keeps the bytes a decode from its point reads; the
+		// rest are zero.
+		used := parsed.Points[i].UsedWindow
+		if dw != nil && used == nil {
+			t.Fatalf("point %d: no window usage read back", i)
+		}
+		keep := make([]bool, len(dw))
+		for _, u := range used {
+			keep[u] = true
+		}
+		for k := range dw {
+			if want := dw[k] * b2u8(keep[k]); sw[k] != want {
+				t.Fatalf("point %d window byte %d: %d, want %d", i, k, sw[k], want)
+			}
 		}
 	}
 	r, err := NewReaderAt(bytes.NewReader(comp), int64(len(comp)), WithIndex(parsed), WithWorkers(1))
@@ -179,27 +193,81 @@ func TestSparseWindowIndexRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSparseWindowDeterminismAcrossWorkers(t *testing.T) {
-	payload := makePayload(33, 2<<20)
-	comp := gz(t, payload, BestSpeed)
-	a, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), WithIndexSpacing(1<<20), WithSparseWindows(true), WithWorkers(1))
-	if err != nil {
-		t.Fatal(err)
+// TestWindowDeterminism builds one stream's index on every capture path, worker
+// count and chunk size: the bytes must not depend on how a decode split the
+// stream, nor change when read back and written again.
+func TestWindowDeterminism(t *testing.T) {
+	// Text of a few letters: blocks of ~64 KiB, so many points, at chunk starts too.
+	rng := rand.New(rand.NewSource(33))
+	payload := make([]byte, 8<<20)
+	for i := range payload {
+		payload[i] = "abcdefghij \n"[rng.Intn(12)]
 	}
-	b, err := BuildIndex(bytes.NewReader(comp), int64(len(comp)), WithIndexSpacing(1<<20), WithSparseWindows(true), WithWorkers(4))
-	if err != nil {
-		t.Fatal(err)
+	comp := gz(t, payload, DefaultCompression)
+	size := int64(len(comp))
+	for _, sparse := range []bool{false, true} {
+		var ref []byte
+		for _, w := range []int{1, 2, 4, 8} {
+			for _, cs := range []int{0, 128 << 10, 1 << 20} {
+				opts := []Option{WithIndexSpacing(64 << 10), WithSparseWindows(sparse), WithWorkers(w)}
+				if cs > 0 {
+					opts = append(opts, WithChunkSize(cs))
+				}
+				paths := map[string]func() (*Index, error){
+					"BuildIndex": func() (*Index, error) { return BuildIndex(bytes.NewReader(comp), size, opts...) },
+					"NewReaderAt": func() (*Index, error) {
+						r, err := NewReaderAt(bytes.NewReader(comp), size, append(opts, WithKeepIndex(true))...)
+						if err != nil {
+							return nil, err
+						}
+						if _, err := io.Copy(io.Discard, r); err != nil {
+							return nil, err
+						}
+						return r.Index()
+					},
+					"NewReader": func() (*Index, error) {
+						r, err := NewReaderWithOptions(bytes.NewReader(comp), append(opts, WithKeepIndex(true))...)
+						if err != nil {
+							return nil, err
+						}
+						if _, err := io.Copy(io.Discard, r); err != nil {
+							return nil, err
+						}
+						return r.Index()
+					},
+				}
+				for name, build := range paths {
+					ix, err := build()
+					if err != nil {
+						t.Fatalf("sparse=%v %s workers=%d chunk=%d: %v", sparse, name, w, cs, err)
+					}
+					b, err := ix.Bytes()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ref == nil {
+						ref = b
+						if len(ix.Points) < 20 {
+							t.Fatalf("%d points, want many", len(ix.Points))
+						}
+					} else if !bytes.Equal(b, ref) {
+						t.Fatalf("sparse=%v %s workers=%d chunk=%d: index bytes differ", sparse, name, w, cs)
+					}
+				}
+			}
+		}
+		back, err := ReadIndexBytes(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := back.Bytes(); !bytes.Equal(b, ref) {
+			t.Fatalf("sparse=%v: written again, the index differs", sparse)
+		}
 	}
-	ab, err := a.Bytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bb, err := b.Bytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(ab, bb) {
-		t.Fatal("index bytes differ across workers")
+	// No compressed stream to compute window usage from.
+	_, err := NewReaderWithOptions(io.MultiReader(bytes.NewReader(comp)), WithKeepIndex(true), WithSparseWindows(true))
+	if !errors.Is(err, ErrInvalidOptions) {
+		t.Fatalf("sparse capture from a plain io.Reader: %v, want ErrInvalidOptions", err)
 	}
 }
 
@@ -254,6 +322,44 @@ func TestSparseWindowPartialWindow(t *testing.T) {
 		}
 		if nr != len(got) || !bytes.Equal(got, payload[off:off+int64(len(got))]) {
 			t.Fatalf("off=%d: mismatch", off)
+		}
+	}
+}
+
+func b2u8(b bool) byte {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// TestIndexWindowMagic: a window of plain text that starts like an encoded one
+// reads back as itself, dense or sparse, whole or in place.
+func TestIndexWindowMagic(t *testing.T) {
+	for _, magic := range []string{windowMagicDeflate, windowMagicSparse} {
+		for _, sparse := range []bool{false, true} {
+			w := bytes.Repeat([]byte("x"), 32768)
+			copy(w, magic)
+			ix := &Index{CompressedSize: 100, UncompressedSize: 50000, Spacing: 32768, WindowSize: 32768, SparseWindows: sparse,
+				Points: []Point{{CmpOffset: 0, UncmpOffset: 0}, {CmpOffset: 10, UncmpOffset: 40000, Window: w}}}
+			b, err := ix.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			back, err := ReadIndexBytes(b)
+			if err != nil {
+				t.Fatalf("%s sparse=%v: %v", magic, sparse, err)
+			}
+			if !bytes.Equal(back.Points[1].Window, w) {
+				t.Fatalf("%s sparse=%v: the window reads back otherwise", magic, sparse)
+			}
+			lz, err := OpenIndex(bytes.NewReader(b), int64(len(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p, err := lz.Point(1); err != nil || !bytes.Equal(p.Window, w) {
+				t.Fatalf("%s sparse=%v: in place, the window reads back otherwise (%v)", magic, sparse, err)
+			}
 		}
 	}
 }

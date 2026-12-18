@@ -20,8 +20,9 @@ type Point struct {
 	UncmpOffset int64  // byte offset in the uncompressed stream
 	Bits        uint8  // 0-7 bits to prime from the preceding byte
 	Window      []byte // preceding WindowSize uncompressed bytes, or nil
-	// UsedWindow lists the window indices referenced by markers at this
-	// checkpoint (in-memory only; used for sparse serialization).
+	// UsedWindow lists the window indices a decode from this point reads,
+	// for sparse serialization: nil until computed (fillUsage) or read from a
+	// sparse window.
 	UsedWindow []uint16
 }
 

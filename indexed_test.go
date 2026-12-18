@@ -37,6 +37,17 @@ func TestBuildIndexAndReadAt(t *testing.T) {
 		if len(ix2.Points) != len(ix.Points) {
 			t.Fatalf("point count mismatch %d != %d", len(ix2.Points), len(ix.Points))
 		}
+		// Read in place, the same points and windows.
+		lz, err := OpenIndex(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatalf("size=%d OpenIndex: %v", size, err)
+		}
+		for i := range ix2.Points {
+			p, err := lz.Point(i)
+			if err != nil || p.CmpOffset != ix2.Points[i].CmpOffset || p.UncmpOffset != ix2.Points[i].UncmpOffset || p.Bits != ix2.Points[i].Bits || !bytes.Equal(p.Window, ix2.Points[i].Window) {
+				t.Fatalf("size=%d point %d: in place %+v, %v", size, i, p, err)
+			}
+		}
 		// Random-access reads.
 		z, err := NewReaderAt(bytes.NewReader(comp), int64(len(comp)), WithIndex(ix2), WithWorkers(1))
 		if err != nil {
@@ -57,6 +68,19 @@ func TestBuildIndexAndReadAt(t *testing.T) {
 			}
 			if nr != n || !bytes.Equal(got, want) {
 				t.Fatalf("size=%d off=%d n=%d: mismatch (got %d bytes)", size, off, n, nr)
+			}
+			// Through just the points around the read, as a LazyIndex gives them.
+			k := ix2.findPoint(int64(off))
+			sl, err := lz.Slice(k, k+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			zs, err := NewReaderAt(bytes.NewReader(comp), int64(len(comp)), WithIndex(sl), WithWorkers(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if nr, err := zs.ReadAt(got, int64(off)); (err != nil && err != io.EOF) || nr != n || !bytes.Equal(got, want) {
+				t.Fatalf("size=%d off=%d n=%d: through a slice, %d bytes, %v", size, off, n, nr, err)
 			}
 		}
 		z.Close()

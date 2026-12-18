@@ -653,14 +653,7 @@ func (d *parDecoder) resolveChunk(ch *chunk) ([]byte, error) {
 		}
 	}
 	for _, mk := range ch.marks {
-		pt := d.cp.block(mk.bitPos, d.curUnc+int64(mk.out), func() []byte { return d.windowAt(out, mk.out) })
-		// Only a point at exactly the chunk start has a window whose marker
-		// usage this chunk fully describes.
-		if pt != nil && pt.Window != nil && mk.out == 0 && hasSpans && d.opts.SparseWindows {
-			if used := ch.spans.usedWindowIndices(); len(used) > 0 {
-				pt.UsedWindow = used
-			}
-		}
+		d.cp.block(mk.bitPos, d.curUnc+int64(mk.out), func() []byte { return d.windowAt(out, mk.out) })
 	}
 	if d.verifyCRC {
 		chunkCRC := ch.outCRC

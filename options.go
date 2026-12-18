@@ -187,9 +187,12 @@ func WithIndex(ix *Index) Option { return func(o *options) { o.Index = ix } }
 // with Reader.Index.
 func WithKeepIndex(v bool) Option { return func(o *options) { o.KeepIndex = v } }
 
-// WithSparseWindows stores index windows compressed (and, when marker usage
-// is known, sparsely) instead of dense 32 KiB arrays. Default false, for
-// byte-compatibility with indexed_gzip.
+// WithSparseWindows stores each index window as only the bytes a decode from
+// its point reads, when that is smaller than the dense 32 KiB. Default false,
+// for byte-compatibility with indexed_gzip. The usage is computed from the
+// compressed stream, so an index kept while reading (WithKeepIndex) needs an
+// io.ReaderAt source; the bytes depend on the stream alone, never on workers
+// or chunking.
 func WithSparseWindows(v bool) Option { return func(o *options) { o.SparseWindows = v } }
 
 // WithLiveCheckpoints calls fn for every confirmed deflate block boundary as
